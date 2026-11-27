@@ -20,13 +20,53 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 APPFWBOOT_C = ROOT / "src" / "appFwBoot_g4host.c"
 BRIDGE_MEDIA_H = ROOT / "src" / "g4host_bridge_media.h"
+BRIDGE_OPTICS_H = ROOT / "src" / "g4host_bridge_optics.h"
 TEST_BRIDGE_C = ROOT / "src" / "test_bridge_media.c"
 LIBOBJ_SHIM_S = ROOT / "src" / "libObjShim.S"
 BUILD_PROD_PY = ROOT / "tools" / "build" / "build_prod_image.py"
 VERIFY_PROD_PY = ROOT / "tools" / "build" / "verify_prod_image.py"
+OUT = ROOT / "build_out"
+FW_LIBOBJ = ROOT / "firmware" / "gen4" / "lib" / "libObj.so"
+FW_BACKUP_IMG = ROOT / "firmware" / "backup" / "nflasha15.bin"
 
 FW203_LIBOBJ_SHA256 = "cfdc59b94fa56116e9d99154ca03a2c1aaf6039dd272679b78b0b76e21c722ac"
 DOCKER_EXT2_IMAGE = "ubuntu:24.04"
+
+# FW 2.03 libObj.so prologue bytes (verified against firmware/gen4/lib/libObj.so)
+LIBOBJ_PROLOGUES = {
+    0x008B9E54: bytes.fromhex("b0b584b004af0546"),  # infra_tp_sus
+    0x008C2394: bytes.fromhex("b0b584b004af0546"),  # infra_input_sus
+    0x007755B0: bytes.fromhex("f0b583b000af124d"),  # rm_wait_sig
+    0x00774110: bytes.fromhex("80b500af01f0e4fb"),  # rm_exit
+    0x006F923C: bytes.fromhex("80b5062100af0220"),  # grm_term
+    0x00775120: bytes.fromhex("f0b583b0441e00af"),  # rm_wait
+    0x008C0DB8: bytes.fromhex("2de9f0478ab004af"),  # osal_send
+    0x006272B2: bytes.fromhex("80b500afe3f602e0"),  # uxengine_sus
+    0x00686068: bytes.fromhex("b0b54ff480401c4c"),  # grm_sus
+}
+
+APPFW_GOT_EXPECTED = {
+    0x0377B408: "__assert_fail",
+    0x0377B5E4: "osal_valloc_msg_wait",
+    0x0377AE50: "_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE",
+    0x0377AD5C: "osal_snd_sync_direct",
+    0x0377B270: "GRM_fbrmCheckUpdateFinished",
+    0x0377AFE0: "_ZN2ux6gfxeng14GraphicsEngine15drawFramebufferEv",
+    0x0377B664: "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimdf",
+    0x0377AF4C: "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimdf",
+    0x0377AC34: "_ZN10InfraInput11SetCallbackEPiPFviP16_InfraInputEvensf",
+    0x0377B640: "_ZN10InfraInput15SetEventKeyListEiP18_InfraInputKeyLisuH",
+    0x0377B5D8: "_ZN16infra_wrapper_bb6detail12adf_ext_typeERKNS_17adf_ext_type_in_tERNS_18adf_ext_type_out_tE",
+    0x0377B374: "_ZN3MWF8RsrcAcsr7AcquireEPNS_6ObjMsgENS0_8AcqAct_tEb",
+    0x0377AE4C: "_ZN3MWF8RsrcAcsr7ReleaseEv",
+}
+
+LIBOB5_EXPORTS = (
+    "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimdf",
+    "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimdf",
+    "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimdf",
+    "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU",
+)
 
 _C_TOKEN_RE = re.compile(
     r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(/\*.*?\*/|//[^\n]*)',
@@ -116,6 +156,74 @@ def check_appfwboot_guards() -> None:
         re.search(r'\bmkdir\s*\(\s*"/(?:mnt|media)/sdcard"', code) is None,
         "appFwBoot_g4host.c does not call mkdir on /mnt/sdcard or /media/sdcard",
     )
+
+    # 9. MsecTimdf preferred for all 3 WidgetSystem mouse methods
+    for meth in ("postMousePress", "postMouseMove", "postMouseRelease"):
+        require(
+            f"WidgetSystem" in code and "MsecTimdf" in code and meth in code
+            and f"{meth}E" in code and "MsecTimdf" in code,
+            f"appFwBoot_g4host.c prefers MsecTimdf for WidgetSystem::{meth}",
+        )
+        require(
+            re.search(
+                rf'_ZN2ux6wgtsys12WidgetSystem\d+{re.escape(meth)}E[^"]*MsecTimdf',
+                code,
+            )
+            is not None,
+            f"appFwBoot_g4host.c contains mangled MsecTimdf symbol for {meth}",
+        )
+
+    # 10. Dynamic libmpr GOT[pthread_create]; no hardcoded 0x00c49994 in non-comment code
+    require(
+        'find_elf32_got_slot(mpr_base, "pthread_create")' in code,
+        'appFwBoot_g4host.c dynamically resolves libmpr GOT pthread_create via find_elf32_got_slot(mpr_base, ...)',
+    )
+    require(
+        "0x00c49994" not in code_nostr.lower() and "0xc49994" not in code_nostr.lower(),
+        "appFwBoot_g4host.c has 0 occurrences of hardcoded 0x00c49994 in non-comment code",
+    )
+
+    # 11. exp_mpr_log_q 8-byte signature before patching log_q_va (0x007eed8c)
+    require(
+        "exp_mpr_log_q" in code
+        and "0x007eed8cu" in code
+        and re.search(
+            r"exp_mpr_log_q\[8\]\s*=\s*\{[^}]*0x80u[^}]*0xb5u[^}]*0x00u[^}]*0xafu[^}]*0xbdu[^}]*0xe8u[^}]*0x80u[^}]*0x40u",
+            code,
+        )
+        is not None,
+        "appFwBoot_g4host.c checks exp_mpr_log_q 8-byte signature before patching 0x007eed8c",
+    )
+
+    # 12. ASTRA_LOG_MAX_BYTES cap + g_astra_debug_verbose gating on TRACE_EVT_POP
+    require(
+        "ASTRA_LOG_MAX_BYTES" in code and "g_astra_debug_verbose" in code,
+        "appFwBoot_g4host.c defines ASTRA_LOG_MAX_BYTES and g_astra_debug_verbose",
+    )
+    require(
+        "TRACE_EVT_POP" in code
+        and re.search(
+            r"g_astra_debug_verbose\s*\|\|\s*tc\s*<=\s*40u",
+            code,
+        )
+        is not None,
+        "appFwBoot_g4host.c gates TRACE_EVT_POP with g_astra_debug_verbose / rate limit",
+    )
+
+    # 13. pthread tracker failure-path free
+    require(
+        "hook_pthread_create_tracker" in code and "if (rc != 0) free(w)" in code,
+        "appFwBoot_g4host.c frees wrapper on pthread_create failure (if (rc != 0) free(w))",
+    )
+
+
+def check_bridge_optics_atomics() -> None:
+    raw = BRIDGE_OPTICS_H.read_text(encoding="utf-8")
+    code = strip_c_comments(raw)
+    require("__atomic_add_fetch" in code,
+            "g4host_bridge_optics.h uses __atomic_add_fetch counters")
+    require("__atomic_exchange_n" in code,
+            "g4host_bridge_optics.h uses __atomic_exchange_n on lens broadcast done")
 
 
 def check_bridge_media_header() -> None:
@@ -227,12 +335,148 @@ def run_bridge_media_unit_tests() -> None:
         )
 
 
+def _try_import_elftools():
+    try:
+        from elftools.elf.elffile import ELFFile  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _elf_dynsym_names(path: Path) -> set[str]:
+    from elftools.elf.elffile import ELFFile
+
+    with open(path, "rb") as fp:
+        elf = ELFFile(fp)
+        dyn = elf.get_section_by_name(".dynsym")
+        if dyn is None:
+            return set()
+        return {s.name for s in dyn.iter_symbols() if s.name}
+
+
+def _elf_got_symbol_map(path: Path, want_offsets: set[int]) -> dict[int, str]:
+    from elftools.elf.elffile import ELFFile
+
+    found: dict[int, str] = {}
+    with open(path, "rb") as fp:
+        elf = ELFFile(fp)
+        dyn = elf.get_section_by_name(".dynsym")
+        if dyn is None:
+            return found
+        for sec in elf.iter_sections():
+            if not hasattr(sec, "iter_relocations"):
+                continue
+            for rel in sec.iter_relocations():
+                off = rel["r_offset"]
+                if off in want_offsets and off not in found:
+                    sym = dyn.get_symbol(rel["r_info_sym"])
+                    found[off] = sym.name
+                    if len(found) == len(want_offsets):
+                        return found
+    return found
+
+
+def _elf_has_dyn_reloc_symbol(path: Path, symbol: str) -> bool:
+    from elftools.elf.elffile import ELFFile
+
+    with open(path, "rb") as fp:
+        elf = ELFFile(fp)
+        dyn = elf.get_section_by_name(".dynsym")
+        if dyn is None:
+            return False
+        for sec in elf.iter_sections():
+            if not hasattr(sec, "iter_relocations"):
+                continue
+            for rel in sec.iter_relocations():
+                sym = dyn.get_symbol(rel["r_info_sym"])
+                if sym.name == symbol:
+                    return True
+    return False
+
+
+def check_offline_elf_and_firmware() -> None:
+    """Offline ELF symbol/GOT + firmware prologue checks (when elftools + local trees exist)."""
+    if not _try_import_elftools():
+        print("[SKIP] elftools not importable; skipping offline ELF/GOT verification")
+        return
+    if not OUT.is_dir() or not (ROOT / "firmware").is_dir():
+        print("[SKIP] build_out/ or firmware/ missing; skipping offline ELF/GOT verification")
+        return
+
+    libob5 = OUT / "libOb5.so"
+    appfw = OUT / "appFw.so"
+    if libob5.is_file():
+        names = _elf_dynsym_names(libob5)
+        for sym in LIBOB5_EXPORTS:
+            require(sym in names, f"build_out/libOb5.so exports {sym}")
+    else:
+        print("[SKIP] build_out/libOb5.so missing; skipping libOb5 export checks")
+
+    if appfw.is_file():
+        got = _elf_got_symbol_map(appfw, set(APPFW_GOT_EXPECTED))
+        for off, sym in APPFW_GOT_EXPECTED.items():
+            require(
+                got.get(off) == sym,
+                f"build_out/appFw.so GOT[0x{off:08x}] == {sym}",
+            )
+    else:
+        print("[SKIP] build_out/appFw.so missing; skipping appFw GOT checks")
+
+    if FW_LIBOBJ.is_file():
+        data = FW_LIBOBJ.read_bytes()
+        for off, exp in LIBOBJ_PROLOGUES.items():
+            actual = data[off : off + 8]
+            require(
+                actual == exp,
+                f"firmware/gen4/lib/libObj.so @0x{off:08x} prologue == {exp.hex()}",
+            )
+    else:
+        print("[SKIP] firmware/gen4/lib/libObj.so missing; skipping prologue checks")
+
+    # firmware/backup/nflasha15.bin:/lib/libmpr.so
+    if FW_BACKUP_IMG.is_file():
+        sys.path.insert(0, str(ROOT / "tools" / "flash"))
+        from ext2_read import Ext2Reader  # noqa: E402
+
+        reader = Ext2Reader(FW_BACKUP_IMG)
+        try:
+            ino = reader.lookup("/lib/libmpr.so")
+            require(ino is not None, "firmware/backup/nflasha15.bin contains /lib/libmpr.so")
+            assert ino is not None
+            mpr = reader.read_file(ino)
+            exp_log_q = bytes.fromhex("80b500afbde88040")
+            actual = mpr[0x007EED8C : 0x007EED8C + 8]
+            require(
+                actual == exp_log_q,
+                "backup nflasha15:/lib/libmpr.so @0x007eed8c prologue == 80b500afbde88040",
+            )
+            # Write to a temp path for elftools reloc scan
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(suffix="_libmpr.so", delete=False) as tmp:
+                tmp.write(mpr)
+                tmp_path = Path(tmp.name)
+            try:
+                require(
+                    _elf_has_dyn_reloc_symbol(tmp_path, "pthread_create"),
+                    "backup nflasha15:/lib/libmpr.so has GOT/reloc for pthread_create",
+                )
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        finally:
+            reader.close()
+    else:
+        print("[SKIP] firmware/backup/nflasha15.bin missing; skipping libmpr checks")
+
+
 def main() -> int:
     check_appfwboot_guards()
+    check_bridge_optics_atomics()
     check_bridge_media_header()
     check_libobj_shim()
     check_prod_build_and_verify_scripts()
     run_bridge_media_unit_tests()
+    check_offline_elf_and_firmware()
     print("[SUCCESS] All ZV-E10 FW 2.03 regression guards passed.")
     return 0
 
