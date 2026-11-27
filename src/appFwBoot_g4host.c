@@ -926,15 +926,20 @@ typedef struct {
     uint32_t fmt;
     uint32_t type;
     uint8_t *rgba; /* RGBA8888 线性缓冲 (w * h * 4) */
+    uint8_t  is_swizzled;
+    uint8_t  unswizzled;
+    uint32_t lru_tick;
 } GeminiTexSlot;
 
-#define MAX_GEMINI_TEX 256
+#define MAX_GEMINI_TEX 2048
 static GeminiTexSlot g_tex_slots[MAX_GEMINI_TEX];
+static uint32_t      g_tex_lru_clock = 0;
 static uint32_t      g_cur_gl_tex_id = 0;
 static int           g_gl_hooks_done = 0;
 static uintptr_t     g_libob5_base_cached = 0;
 
 typedef void (*gl_bind_fn_t)(uint32_t target, uint32_t texture);
+typedef void (*gl_deltex_fn_t)(int32_t n, const uint32_t *textures);
 typedef void (*gl_teximg_fn_t)(uint32_t target, int32_t level, int32_t internalformat,
                                int32_t width, int32_t height, int32_t border,
                                uint32_t format, uint32_t type, const void *pixels);
@@ -944,24 +949,60 @@ typedef void (*gl_texsub_fn_t)(uint32_t target, int32_t level, int32_t xoffset, 
 typedef uintptr_t (*g5_swap_fn_t)(uintptr_t s);
 
 static gl_bind_fn_t   g_orig_gl_bind = NULL;
+static gl_deltex_fn_t g_orig_gl_deltex = NULL;
 static gl_teximg_fn_t g_orig_gl_teximg = NULL;
 static gl_texsub_fn_t g_orig_gl_texsub = NULL;
 static g5_swap_fn_t   g_orig_g5_swap = NULL;
+
+static void free_tex_slot(GeminiTexSlot *slot)
+{
+    if (!slot) return;
+    if (slot->rgba) {
+        munmap(slot->rgba, ((size_t)slot->w * (size_t)slot->h * 4u + 4095u) & ~4095u);
+        slot->rgba = NULL;
+    }
+    slot->tex_id = 0;
+    slot->w = 0;
+    slot->h = 0;
+    slot->fmt = 0;
+    slot->type = 0;
+    slot->is_swizzled = 0;
+    slot->unswizzled = 0;
+    slot->lru_tick = 0;
+}
 
 static GeminiTexSlot *find_or_alloc_tex_slot(uint32_t tex_id, int create)
 {
     if (tex_id == 0) return NULL;
     for (int i = 0; i < MAX_GEMINI_TEX; i++) {
-        if (g_tex_slots[i].tex_id == tex_id) return &g_tex_slots[i];
+        if (g_tex_slots[i].tex_id == tex_id) {
+            g_tex_slots[i].lru_tick = ++g_tex_lru_clock;
+            return &g_tex_slots[i];
+        }
     }
     if (!create) return NULL;
     for (int i = 0; i < MAX_GEMINI_TEX; i++) {
         if (g_tex_slots[i].tex_id == 0) {
             g_tex_slots[i].tex_id = tex_id;
+            g_tex_slots[i].is_swizzled = 0;
+            g_tex_slots[i].unswizzled = 0;
+            g_tex_slots[i].lru_tick = ++g_tex_lru_clock;
             return &g_tex_slots[i];
         }
     }
-    return NULL;
+    /* 槽位满时按 LRU 淘汰最久未使用的纹理，避免新字模/图标被静默丢弃 */
+    int victim = 0;
+    uint32_t best_tick = g_tex_slots[0].lru_tick;
+    for (int i = 1; i < MAX_GEMINI_TEX; i++) {
+        if (g_tex_slots[i].lru_tick < best_tick) {
+            best_tick = g_tex_slots[i].lru_tick;
+            victim = i;
+        }
+    }
+    free_tex_slot(&g_tex_slots[victim]);
+    g_tex_slots[victim].tex_id = tex_id;
+    g_tex_slots[victim].lru_tick = ++g_tex_lru_clock;
+    return &g_tex_slots[victim];
 }
 
 static inline void decode_gl_pixel(const uint8_t *src, uint32_t fmt, uint32_t type, uint8_t out[4])
@@ -1015,6 +1056,24 @@ static void g5_hook_gl_bind_texture(uint32_t target, uint32_t texture)
     if (g_orig_gl_bind) g_orig_gl_bind(target, texture);
 }
 
+static void g5_hook_gl_delete_textures(int32_t n, const uint32_t *textures)
+{
+    if (n > 0 && n <= 4096 && textures) {
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t id = textures[i];
+            if (id == 0) continue;
+            for (int s = 0; s < MAX_GEMINI_TEX; s++) {
+                if (g_tex_slots[s].tex_id == id) {
+                    free_tex_slot(&g_tex_slots[s]);
+                    break;
+                }
+            }
+            if (g_cur_gl_tex_id == id) g_cur_gl_tex_id = 0;
+        }
+    }
+    if (g_orig_gl_deltex) g_orig_gl_deltex(n, textures);
+}
+
 static void g5_hook_gl_tex_image_2d(uint32_t target, int32_t level, int32_t internalformat,
                                     int32_t width, int32_t height, int32_t border,
                                     uint32_t format, uint32_t type, const void *pixels)
@@ -1038,6 +1097,7 @@ static void g5_hook_gl_tex_image_2d(uint32_t target, int32_t level, int32_t inte
             slot->h = height;
             slot->fmt = format;
             slot->type = type;
+            slot->unswizzled = 0;
             if (slot->rgba && pixels) {
                 const uint8_t *src = (const uint8_t *)pixels;
                 size_t bpp = gl_bpp(format, type);
@@ -1622,8 +1682,6 @@ static uintptr_t g5_sw_dmp_blit(uintptr_t req, uintptr_t mode, uintptr_t params,
 
 typedef uintptr_t (*g5_tex2_upload_fn_t)(uintptr_t t, uintptr_t a1);
 static g5_tex2_upload_fn_t g_orig_tex2_upload = NULL;
-static uint8_t g_tex_unswizzled[512];
-static uint8_t g_tex_swizzled_flag[512];
 static unsigned g_tex2_up_calls = 0;
 static uint8_t *g_unswizzle_tmp = NULL;
 static size_t g_unswizzle_tmp_cap = 0;
@@ -1634,9 +1692,10 @@ static uintptr_t g5_hook_tex2_upload(uintptr_t t, uintptr_t a1)
     if (t > 0x10000u) {
         uint32_t gl_id = *(const uint32_t *)(t + 0x20u);
         uint8_t fl44 = *(const uint8_t *)(t + 0x44u);
-        if (gl_id < 512u) {
-            g_tex_swizzled_flag[gl_id] = (fl44 & 1u) ? 1u : 0u;
-            g_tex_unswizzled[gl_id] = 0u;
+        GeminiTexSlot *slot = gl_id ? find_or_alloc_tex_slot(gl_id, 0) : NULL;
+        if (slot) {
+            slot->is_swizzled = (fl44 & 1u) ? 1u : 0u;
+            slot->unswizzled = 0u;
         }
         if (++g_tex2_up_calls <= 35) {
             logf_("TEX2_UP [#%u]: t=%p gl_id=%u wh=%ux%u fl44=%#x",
@@ -1647,13 +1706,13 @@ static uintptr_t g5_hook_tex2_upload(uintptr_t t, uintptr_t a1)
     return ret;
 }
 
-/* 将 8x8 Morton 排列的纹理槽位就地转为线性 RGBA8888（每个 gl_id 上传周期仅转换一次） */
-static void g5_unswizzle_slot_once(GeminiTexSlot *slot, uint32_t gl_id, int is_tiled)
+/* 将 8x8 Morton 排列的纹理槽位就地转为线性 RGBA8888（每个上传周期仅转换一次，无 gl_id 上限） */
+static void g5_unswizzle_slot_once(GeminiTexSlot *slot, int is_tiled)
 {
-    if (!slot || !slot->rgba || !is_tiled || gl_id >= 512u || g_tex_unswizzled[gl_id]) return;
+    if (!slot || !slot->rgba || !is_tiled || slot->unswizzled) return;
     int w = slot->w, h = slot->h;
     if (w < 8 || h < 8 || (w & 7) != 0 || (h & 7) != 0) {
-        g_tex_unswizzled[gl_id] = 1u;
+        slot->unswizzled = 1u;
         return;
     }
     size_t need = (size_t)w * (size_t)h * 4u;
@@ -1683,7 +1742,7 @@ static void g5_unswizzle_slot_once(GeminiTexSlot *slot, uint32_t gl_id, int is_t
         }
     }
     memcpy(slot->rgba, g_unswizzle_tmp, need);
-    g_tex_unswizzled[gl_id] = 1u;
+    slot->unswizzled = 1u;
 }
 
 static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name);
@@ -1930,6 +1989,7 @@ static void ensure_gl_shadow_hooks(uintptr_t s)
     g_libob5_base_cached = (uintptr_t)dli.dli_fbase;
     logf_("HOOK_GL: 解析 libOb5 基址 = %p，安装 GL 纹理/Clear/Swap 影子钩子...", (void *)g_libob5_base_cached);
     g_orig_gl_bind       = (gl_bind_fn_t)make_thumb_trampoline_8(g_libob5_base_cached + 0x16d9a0u, (void *)g5_hook_gl_bind_texture, "glBindTexture");
+    g_orig_gl_deltex     = (gl_deltex_fn_t)make_thumb_trampoline_8(g_libob5_base_cached + 0x16c450u, (void *)g5_hook_gl_delete_textures, "glDeleteTextures");
     g_orig_gl_teximg     = (gl_teximg_fn_t)make_thumb_trampoline_8(g_libob5_base_cached + 0x168780u, (void *)g5_hook_gl_tex_image_2d, "glTexImage2D");
     g_orig_gl_texsub     = (gl_texsub_fn_t)make_thumb_trampoline_8(g_libob5_base_cached + 0x1682f0u, (void *)g5_hook_gl_tex_sub_image_2d, "glTexSubImage2D");
     g_orig_gl_clear      = (gl_clear_fn_t)make_thumb_trampoline_8(g_libob5_base_cached + 0x16d400u, (void *)g5_hook_gl_clear, "glClear");
@@ -2005,10 +2065,10 @@ static uintptr_t g5_hook_gemini_rect(uintptr_t r, uintptr_t s, uintptr_t m, uint
     uintptr_t t = (s > 0x10000u) ? *(const uintptr_t *)(s + 0xd0) : 0;
     uint32_t gl_id = (t > 0x10000u) ? *(const uint32_t *)(t + 0x20) : 0;
     GeminiTexSlot *cached = gl_id ? find_or_alloc_tex_slot(gl_id, 0) : NULL;
-    int is_tiled = (gl_id < 512u && g_tex_swizzled_flag[gl_id])
+    int is_tiled = (cached && cached->is_swizzled)
                 || (t > 0x10000u && (*(const uint8_t *)(t + 0x44u) & 1u));
     if (cached && cached->rgba) {
-        g5_unswizzle_slot_once(cached, gl_id, is_tiled);
+        g5_unswizzle_slot_once(cached, is_tiled);
     }
 
     if (g_gemini_rect_calls <= 60) {
@@ -2085,9 +2145,10 @@ static uintptr_t g5_hook_gemini_rect(uintptr_t r, uintptr_t s, uintptr_t m, uint
     }
 
     if (!cached || !cached->rgba || cached->w <= 0 || cached->h <= 0 || dw <= 0 || dh <= 0) {
-        if ((!cached || !cached->rgba) && g_gemini_rect_calls <= 50) {
-            logf_("G5_GEMINI_RECT [MISS #%u]: gl_id=%u s=%p t=%p cached=%p",
-                  g_gemini_rect_calls, gl_id, (void *)s, (void *)t, (void *)cached);
+        static unsigned g_rect_miss_logs = 0;
+        if ((!cached || !cached->rgba) && ++g_rect_miss_logs <= 30) {
+            logf_("G5_GEMINI_RECT [MISS #%u/%u]: gl_id=%u s=%p t=%p cached=%p",
+                  g_rect_miss_logs, g_gemini_rect_calls, gl_id, (void *)s, (void *)t, (void *)cached);
         }
         return 1;
     }
@@ -2147,10 +2208,10 @@ static uintptr_t g5_hook_gemini_quad(uintptr_t r, uintptr_t s, uintptr_t m, uint
     uintptr_t t = (s > 0x10000u) ? *(const uintptr_t *)(s + 0xd0) : 0;
     uint32_t gl_id = (t > 0x10000u) ? *(const uint32_t *)(t + 0x20) : 0;
     GeminiTexSlot *cached = gl_id ? find_or_alloc_tex_slot(gl_id, 0) : NULL;
-    int is_tiled = (gl_id < 512u && g_tex_swizzled_flag[gl_id])
+    int is_tiled = (cached && cached->is_swizzled)
                 || (t > 0x10000u && (*(const uint8_t *)(t + 0x44u) & 1u));
     if (cached && cached->rgba) {
-        g5_unswizzle_slot_once(cached, gl_id, is_tiled);
+        g5_unswizzle_slot_once(cached, is_tiled);
     }
     const uint8_t *rgba = c > 0x10000u ? (const uint8_t *)c : NULL;
     uint8_t cr = rgba ? rgba[0] : 255;
@@ -4367,6 +4428,20 @@ static void g4_retire_duplicate_input_threads(uintptr_t g4base)
           pIn, in_slot ? (unsigned long)(in_slot - g4base) : 0ul);
 
     if ((uintptr_t)pTp > 0x10000u) {
+        /* 严格遵循 libObj.so ~InfraTp 析构顺序：先注销 [pTp+0x2c] 在 0x007b018d 上的 OSAL 同步回调，
+         * 再退役四代 I-TpMain/I-TpRecv 防止双活抢占 0x007b0026/0x007b002b */
+        typedef int (*real_unreg_cb_fn_t)(uint32_t qid, uint32_t cb_handle);
+        real_unreg_cb_fn_t pUnregCb = (real_unreg_cb_fn_t)dlsym(RTLD_DEFAULT, "osal_unreg_msg_queue_cb");
+        uint32_t tp_cb = *(volatile uint32_t *)((uintptr_t)pTp + 0x2cu);
+        if (tp_cb != 0u && pUnregCb) {
+            int urc = pUnregCb(0x007b018du, tp_cb);
+            *(volatile uint32_t *)((uintptr_t)pTp + 0x2cu) = 0u;
+            logf_("G4_INPUT_RETIRE: 注销 Gen4 InfraTp 同步回调 (qid=0x007b018d, handle=0x%x, rc=%d)",
+                  tp_cb, urc);
+        } else {
+            logf_("G4_INPUT_RETIRE: Gen4 InfraTp 同步回调跳过 (handle=0x%x, pUnregCb=%p)",
+                  tp_cb, (void *)pUnregCb);
+        }
         /* 触屏已交由五代 libOb5:InfraTp 原生独占，先于五代启动前干净退役四代 I-TpMain/I-TpRecv 防止双活抢占 0x007b0026/0x007b002b */
         g4_stop_one_input_thread(g4base, pTp, 0x28u, 0x007b002bu, 0x0cu, "I-TpMain", "I-TpMain");
         g4_stop_one_input_thread(g4base, pTp, 0x24u, 0x007b0026u, 0x10u, "I-TpRecv", "I-TpRecv");
@@ -4404,6 +4479,30 @@ static volatile uint8_t  g_g4_tp_saved_dir0  = 1;
 static volatile uint8_t  g_g4_tp_saved_dir1  = 1;
 static volatile uint8_t  g_g4_tp_saved_sw    = 0;
 static volatile uint8_t  g_g4_tp_saved_raw   = 0;
+static volatile uint32_t g_g4_tp_saved_pw    = 0;
+static volatile uint32_t g_g4_tp_saved_ph    = 0;
+static volatile uint32_t g_g4_tp_saved_cal[8] = {0};
+static volatile int32_t  g_g4_tp_saved_sx    = 0;
+static volatile int32_t  g_g4_tp_saved_sy    = 0;
+
+static void patch_thumb_ret0_sig8(uintptr_t va, const uint8_t exp[8], const char *name)
+{
+    uintptr_t addr = va & ~1u;
+    if (memcmp((const void *)addr, exp, 8) != 0) {
+        logf_("G4_SUS_PATCH_WARN: %s @ %p 签名不匹配，跳过", name, (void *)addr);
+        return;
+    }
+    uintptr_t page = addr & ~4095u;
+    if (mprotect((void *)page, 8192u, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        logf_("G4_SUS_PATCH_WARN: %s @ %p mprotect 失败 errno=%d", name, (void *)addr, errno);
+        return;
+    }
+    /* Thumb: movs r0, #0 (0x2000); bx lr (0x4770) — 逐 16-bit 写避免 2B 对齐地址非对齐访存 */
+    *(volatile uint16_t *)(addr + 0u) = 0x2000u;
+    *(volatile uint16_t *)(addr + 2u) = 0x4770u;
+    __builtin___clear_cache((char *)addr, (char *)addr + 4);
+    logf_("G4_SUS_PATCH: %s @ %p -> movs r0,#0; bx lr 成功", name, (void *)addr);
+}
 
 static void g4_handoff_real_device(void)
 {
@@ -4454,11 +4553,20 @@ static void g4_handoff_real_device(void)
             g_g4_tp_saved_s1   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x3cu);
             g_g4_tp_saved_s2   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x40u);
             g_g4_tp_saved_mode = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x44u);
+            g_g4_tp_saved_pw   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x58u);
+            g_g4_tp_saved_ph   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x5cu);
+            for (unsigned k = 0u; k < 8u; k++) {
+                g_g4_tp_saved_cal[k] = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x60u + k * 4u);
+            }
+            g_g4_tp_saved_sx   = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x80u);
+            g_g4_tp_saved_sy   = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x84u);
             g_g4_tp_saved_valid = 1;
-            logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp=%p 状态: sus=%u dir=(%u,%u) sw=%u raw=%u mode=%u settings=(%u,%u,%u)",
+            logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp=%p 状态: sus=%u dir=(%u,%u) sw=%u raw=%u mode=%u settings=(%u,%u,%u) panel=%ux%u scale=(%d,%d)",
                   pG4Tp, (unsigned)g_g4_tp_saved_sus, (unsigned)g_g4_tp_saved_dir0, (unsigned)g_g4_tp_saved_dir1,
                   (unsigned)g_g4_tp_saved_sw, (unsigned)g_g4_tp_saved_raw,
-                  g_g4_tp_saved_mode, g_g4_tp_saved_s0, g_g4_tp_saved_s1, g_g4_tp_saved_s2);
+                  g_g4_tp_saved_mode, g_g4_tp_saved_s0, g_g4_tp_saved_s1, g_g4_tp_saved_s2,
+                  g_g4_tp_saved_pw, g_g4_tp_saved_ph,
+                  (int)g_g4_tp_saved_sx, (int)g_g4_tp_saved_sy);
         }
     }
     g_real_handoff_stage = "3_infra_tp_sus";
@@ -4478,6 +4586,19 @@ static void g4_handoff_real_device(void)
     g_real_handoff_stage = "3_4_retire_g4_input_threads";
     logf_("G4_HANDOFF [3/5]: 退役四代抢包线程（含 I-TpMain/I-TpRecv），交由五代 libOb5 原生接管触屏...");
     g4_retire_duplicate_input_threads(g4base);
+
+    /* 彻底免疫关机时 im.elf sus_all_u 回调已卸任 Gen4 模块 (uxengine_sus 触发 SIGSEGV fault=0x30)；
+     * 必须在上方 handoff infra_tp_sus(0) 执行完毕后再置 ret 0 */
+    {
+        static const uint8_t exp_uxengine_sus[8]    = {0x80u, 0xb5u, 0x00u, 0xafu, 0xe3u, 0xf6u, 0x02u, 0xe0u};
+        static const uint8_t exp_grm_sus[8]         = {0xb0u, 0xb5u, 0x4fu, 0xf4u, 0x80u, 0x40u, 0x1cu, 0x4cu};
+        static const uint8_t exp_infra_tp_sus[8]    = {0xb0u, 0xb5u, 0x84u, 0xb0u, 0x04u, 0xafu, 0x05u, 0x46u};
+        static const uint8_t exp_infra_input_sus[8] = {0xb0u, 0xb5u, 0x84u, 0xb0u, 0x04u, 0xafu, 0x05u, 0x46u};
+        patch_thumb_ret0_sig8(g4base + 0x006272b2u, exp_uxengine_sus,    "libObj:uxengine_sus");
+        patch_thumb_ret0_sig8(g4base + 0x00686068u, exp_grm_sus,         "libObj:grm_sus");
+        patch_thumb_ret0_sig8(g4base + 0x008b9e54u, exp_infra_tp_sus,    "libObj:infra_tp_sus");
+        patch_thumb_ret0_sig8(g4base + 0x008c2394u, exp_infra_input_sus, "libObj:infra_input_sus");
+    }
 
     /* 安装 libmpr.so SIGSEGV 崩溃免疫桩 (彻底杜绝 0x7ef05e 野指针崩溃，保全媒体主进程) */
     patch_libmpr_crash_guard();
@@ -4931,6 +5052,26 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                           target_mode, mode_rc, *(const volatile uint32_t *)((uintptr_t)pG5Tp + 0x44u));
                 } else {
                     logf_("REAL_INPUT_WARN: SetResourceTpMode (+0x1ff060) 前言不匹配，跳过");
+                }
+
+                if (g_g4_tp_saved_valid && g_g4_tp_saved_pw != 0u) {
+                    uint32_t ob5_pw = *(const volatile uint32_t *)((uintptr_t)pG5Tp + 0x58u);
+                    int32_t  ob5_sx = *(const volatile int32_t  *)((uintptr_t)pG5Tp + 0x80u);
+                    if (ob5_pw == 0u || ob5_sx == 0) {
+                        *(volatile uint8_t  *)((uintptr_t)pG5Tp + 0x30u) = g_g4_tp_saved_dir0;
+                        *(volatile uint8_t  *)((uintptr_t)pG5Tp + 0x31u) = g_g4_tp_saved_dir1;
+                        *(volatile uint32_t *)((uintptr_t)pG5Tp + 0x58u) = g_g4_tp_saved_pw;
+                        *(volatile uint32_t *)((uintptr_t)pG5Tp + 0x5cu) = g_g4_tp_saved_ph;
+                        for (unsigned k = 0u; k < 8u; k++) {
+                            *(volatile uint32_t *)((uintptr_t)pG5Tp + 0x60u + k * 4u) = g_g4_tp_saved_cal[k];
+                        }
+                        *(volatile int32_t *)((uintptr_t)pG5Tp + 0x80u) = g_g4_tp_saved_sx;
+                        *(volatile int32_t *)((uintptr_t)pG5Tp + 0x84u) = g_g4_tp_saved_sy;
+                        logf_("REAL_INPUT: 回写 Gen4 标定矩阵 panel=%ux%u scale=(%d,%d) dir=(%u,%u)",
+                              g_g4_tp_saved_pw, g_g4_tp_saved_ph,
+                              (int)g_g4_tp_saved_sx, (int)g_g4_tp_saved_sy,
+                              (unsigned)g_g4_tp_saved_dir0, (unsigned)g_g4_tp_saved_dir1);
+                    }
                 }
 
                 /* 先置 0 再置 1，强制穿透 SetTpEventSw 的 old==new 短路检查并向 0x7a0020 发送刷新包 */
@@ -6075,6 +6216,7 @@ static void g5_dump_threads_wchan(int sample_app_stacks)
 #define APPFW_OFF_PROP_19BA_SYNC           0x07494530u
 #define APPFW_OFF_BOOT_INFO_BSS            0x0742d18cu
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
+#define ASTRA_EVT_AUTO_SHUTDOWN            0x01000039u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
                                      const uint32_t *opt_scr, uint32_t a4, uint32_t b1, uint32_t b2,
@@ -6109,6 +6251,10 @@ static scr0039_open_fn_t        g_orig_scr0039_open = NULL;
 static rep_boot_init_fn_t       g_orig_rep_boot_init = NULL;
 static rep_boot_can_open_fn_t   g_orig_rep_boot_can_open = NULL;
 static app_get_next_evt_fn_t    g_orig_app_get_next_evt = NULL;
+#ifndef ZVE10_REAL_DEVICE
+static volatile uint64_t        g_tutorial_dismiss_at_ms = 0ULL;
+static volatile uint32_t        g_tutorial_dismiss_tries = 0u;
+#endif
 static g5_translate_3_evs_fn_t  g_orig_translate_3_evs = NULL;
 static g5_custom_key_remap_fn_t g_orig_custom_key_remap = NULL;
 static g5_global_inhibit_fn_t   g_orig_global_inhibit = NULL;
@@ -6233,6 +6379,11 @@ static void g5_hook_custom_key_remap(void *mgr, uint32_t *out_ev, uint32_t *out_
 
 static void g5_hook_global_inhibit_filter(void *mgr, uint32_t *out_evt)
 {
+#ifndef ZVE10_REAL_DEVICE
+    if (__atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_RELAXED) && g5_is_web_interactive()) {
+        return;
+    }
+#endif
     uint32_t orig_type = out_evt ? out_evt[0] : 0u;
     uint32_t orig_ev   = out_evt ? out_evt[2] : 0x143u;
     if (g_orig_global_inhibit) {
@@ -6399,6 +6550,228 @@ static void g5_request_screen_switch(int target_code, const char *reason)
     }
 }
 
+#ifdef ZVE10_REAL_DEVICE
+static volatile int g_real_poweroff_started = 0;
+
+typedef int (*g4_upm_valloc_fn_t)(uint32_t qid, void **out_msg, uint32_t size, uint32_t flags);
+typedef int (*g4_upm_snd_sync_fn_t)(uint32_t qid, void *msg);
+typedef int (*g4_upm_free_fn_t)(uint32_t qid, void *msg);
+
+static void g4_upm_send_poweroff_ok(g4_upm_valloc_fn_t pValloc,
+                                    g4_upm_snd_sync_fn_t pSndSync,
+                                    g4_upm_free_fn_t pFree,
+                                    const char *tag)
+{
+    void *msg_ok = NULL;
+    if (pValloc(0x00924127u, &msg_ok, 8u, 1u) == 0 && msg_ok) {
+        uint32_t *w = (uint32_t *)msg_ok;
+        w[0] = 0x00920125u;
+        w[1] = 1u;
+        int src = pSndSync(0x00924127u, msg_ok);
+        pFree(0x00924127u, msg_ok);
+        logf_("ASTRA_POWEROFF: UPM sendPowerOffOk %s (0x00924127) rc=%d", tag, src);
+        if (g_logfd >= 0) (void)fsync(g_logfd);
+    }
+}
+
+static void *g4_poweroff_worker_thread(void *arg)
+{
+    const char *reason = (const char *)arg;
+    logf_("ASTRA_POWEROFF: 收到关机触发 reason=%s，等待 500ms 后持久化配置并让原厂 UPM 正常断电...",
+          reason ? reason : "?");
+    usleep(500000);
+
+    /* 1. 在原厂 UPM 断电前持久化 Backup 与故障计数，刷新日志与文件系统缓存 */
+    typedef int (*backup_sync_all_fn_t)(void);
+    backup_sync_all_fn_t pBkSync = (backup_sync_all_fn_t)dlsym(RTLD_DEFAULT, "Backup_sync_all");
+    int bk_rc = pBkSync ? pBkSync() : -1;
+    write_int(FAILCNT_PATH, 0);
+    logf_("ASTRA_POWEROFF: Backup_sync_all rc=%d, fail_v2=0，等待 3000ms 由原厂 im.elf/UPM 执行硬件断电...", bk_rc);
+    if (g_logfd >= 0) (void)fsync(g_logfd);
+    sync();
+
+    /* 2. 给原厂 im.elf sus_all_u -> UPM 断电链路 3000ms 完成正常硬件关机 */
+    usleep(3000000);
+
+    /* 3. 若 3000ms 后进程仍存活（例如未触发原生 UPM 链路），发送 Gen4 UPM OSAL 队列指令兜底，
+     *    但绝不调用 SYS_reboot(POWER_OFF)（该调用在 ZV-E10 上会触发重启进入 Boot 2）。 */
+    g4_upm_valloc_fn_t   pValloc  = (g4_upm_valloc_fn_t)dlsym(RTLD_DEFAULT, "osal_valloc_msg_wait");
+    g4_upm_snd_sync_fn_t pSndSync = (g4_upm_snd_sync_fn_t)dlsym(RTLD_DEFAULT, "osal_snd_sync_msg");
+    g4_upm_free_fn_t     pFree    = (g4_upm_free_fn_t)dlsym(RTLD_DEFAULT, "osal_free_msg");
+
+    if (pValloc && pSndSync && pFree) {
+        logf_("ASTRA_POWEROFF: 3000ms 后进程仍存活，触发 UPM OSAL 兜底断电指令...");
+        g4_upm_send_poweroff_ok(pValloc, pSndSync, pFree, "#1");
+        usleep(500000);
+
+        void *msg_req = NULL;
+        if (pValloc(0x00920572u, &msg_req, 16u, 1u) == 0 && msg_req) {
+            uint32_t *w = (uint32_t *)msg_req;
+            w[0] = 0x00920117u;
+            w[1] = 2u;          /* 2 = PowerOff (libObj 0x11ce4e) */
+            w[2] = 0x01070362u; /* factor key (appFw 0x2bbaba8) */
+            w[3] = 0u;
+            int src = pSndSync(0x00920572u, msg_req);
+            pFree(0x00920572u, msg_req);
+            logf_("ASTRA_POWEROFF: UPM requestPowerOff (0x00920572) rc=%d", src);
+            if (g_logfd >= 0) (void)fsync(g_logfd);
+        }
+        usleep(300000);
+        g4_upm_send_poweroff_ok(pValloc, pSndSync, pFree, "#2");
+    }
+
+    logf_("ASTRA_POWEROFF: 关机流程结束（已禁用 SYS_reboot 兜底以防误重启）");
+    if (g_logfd >= 0) (void)fsync(g_logfd);
+    sync();
+    return NULL;
+}
+
+static void g4_trigger_clean_poweroff(const char *reason)
+{
+    if (__atomic_exchange_n(&g_real_poweroff_started, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    pthread_attr_t at;
+    pthread_t th;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 64u * 1024u);
+    int rc = pthread_create(&th, &at, g4_poweroff_worker_thread, (void *)reason);
+    pthread_attr_destroy(&at);
+    logf_("ASTRA_POWEROFF: 启动安全关机收尾线程 reason=%s rc=%d", reason ? reason : "?", rc);
+}
+#endif /* ZVE10_REAL_DEVICE */
+
+/* ========================================================================= */
+/* 多语言解锁与持久化桥接 (appFw 0x02bc31bc / 0x02bc3d98 / 0x02bc3ef4)        */
+/* ========================================================================= */
+#define ASTRA_OFF_LANG_GET_DST   0x02bc31bcu /* bool backup_get_language_dst(uint32_t bkid) */
+#define ASTRA_OFF_LANG_GET       0x02bc3d98u /* void backup_get_language(uint32_t *out) */
+#define ASTRA_OFF_LANG_SET       0x02bc3ef4u /* void backup_set_language(const uint32_t *in) */
+#define ASTRA_LANG_FILE_PATH     STATE_DIR "/lang"
+
+typedef void (*g5_lang_get_fn_t)(uint32_t *out);
+typedef void (*g5_lang_set_fn_t)(const uint32_t *in);
+static g5_lang_get_fn_t g_orig_backup_get_language = NULL;
+static g5_lang_set_fn_t g_orig_backup_set_language = NULL;
+static volatile int     g_astra_lang_loaded        = 0;
+static volatile int     g_astra_lang_val           = -1;
+
+static void g5_load_saved_lang_once(void)
+{
+    if (__atomic_load_n(&g_astra_lang_loaded, __ATOMIC_ACQUIRE)) return;
+    int val = read_int(ASTRA_LANG_FILE_PATH, -1);
+    if (val >= 0 && val <= 33) {
+        __atomic_store_n(&g_astra_lang_val, val, __ATOMIC_RELEASE);
+        logf_("ASTRA_LANG: 从 %s 恢复已保存语言枚举=%d", ASTRA_LANG_FILE_PATH, val);
+    }
+    __atomic_store_n(&g_astra_lang_loaded, 1, __ATOMIC_RELEASE);
+}
+
+static int g5_stub_backup_get_language_dst(uint32_t bkid)
+{
+    (void)bkid;
+    /* 四代 Backup.bin 无五代 0x010d008f+ 地区语言白名单键，统一放行解锁全部 34 种语言 */
+    return 1;
+}
+
+static void g5_hook_backup_get_language(uint32_t *out)
+{
+    g5_load_saved_lang_once();
+    if (g_orig_backup_get_language) {
+        g_orig_backup_get_language(out);
+    }
+    if (!out) return;
+    int saved = __atomic_load_n(&g_astra_lang_val, __ATOMIC_ACQUIRE);
+    uint32_t orig_v = *out;
+    if (saved >= 0 && saved <= 33) {
+        *out = (uint32_t)saved;
+    } else if (orig_v > 33u) {
+        *out = 0u; /* 默认回落 English，防止未初始化脏值触发断言 */
+    }
+    static volatile uint32_t s_get_cnt = 0u;
+    uint32_t c = __atomic_add_fetch(&s_get_cnt, 1u, __ATOMIC_RELAXED);
+    if (c <= 6u) {
+        logf_("ASTRA_LANG: backup_get_language #%u orig=%u saved=%d -> ret=%u",
+              c, orig_v, saved, *out);
+    }
+}
+
+static void g5_hook_backup_set_language(const uint32_t *in)
+{
+    if (g_orig_backup_set_language) {
+        g_orig_backup_set_language(in);
+    }
+    if (in && *in <= 33u) {
+        int val = (int)*in;
+        __atomic_store_n(&g_astra_lang_val, val, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_astra_lang_loaded, 1, __ATOMIC_RELEASE);
+        write_int(ASTRA_LANG_FILE_PATH, val);
+        logf_("ASTRA_LANG: backup_set_language lang=%d -> 已持久化至 %s", val, ASTRA_LANG_FILE_PATH);
+    }
+}
+
+#ifdef ZVE10_REAL_DEVICE
+#define ASTRA_OFF_TP_IS_ON_SETTING  0x02902c0cu
+#define ASTRA_OFF_TP_IS_EN_PANEL_OP 0x02902dc0u
+#define ASTRA_OFF_TP_UIPC_EVENTSW   0x02bb5aecu
+#define ASTRA_OFF_TP_IPC_0059000E   0x02b25dacu
+
+typedef int (*g5_tp_is_on_setting_fn_t)(void);
+typedef int (*g5_tp_is_en_panel_op_fn_t)(void *ctx);
+typedef int (*g5_tp_uipc_eventsw_fn_t)(const uint32_t *in_sw, uint32_t *out_status);
+typedef int (*g5_tp_ipc_0059000e_fn_t)(const uint32_t *in_sw, uint32_t *out_status);
+
+static g5_tp_is_on_setting_fn_t g_orig_tp_is_on_setting = NULL;
+static g5_tp_is_en_panel_op_fn_t g_orig_tp_is_en_panel_op = NULL;
+static g5_tp_uipc_eventsw_fn_t  g_orig_tp_uipc_eventsw  = NULL;
+static g5_tp_ipc_0059000e_fn_t  g_orig_tp_ipc_0059000e  = NULL;
+
+static int g5_hook_tp_is_on_setting(void)
+{
+    static int s_log_cnt = 0;
+    if (s_log_cnt < 5) {
+        s_log_cnt++;
+        logf_("ASTRA_TP: is_on_touch_operation_setting -> force 1 (orig=%p)",
+              (void *)g_orig_tp_is_on_setting);
+    }
+    return 1;
+}
+
+static int g5_hook_tp_is_en_panel_op(void *ctx)
+{
+    static int s_log_cnt = 0;
+    if (s_log_cnt < 5) {
+        s_log_cnt++;
+        logf_("ASTRA_TP: is_enabled_touch_panel_operation(ctx=%p) -> force 1 (orig=%p)",
+              ctx, (void *)g_orig_tp_is_en_panel_op);
+    }
+    return 1;
+}
+
+static int g5_hook_tp_uipc_eventsw(const uint32_t *in_sw, uint32_t *out_status)
+{
+    uint32_t req = in_sw ? *in_sw : 0xffffffffu;
+    int rc = g_orig_tp_uipc_eventsw ? g_orig_tp_uipc_eventsw(in_sw, out_status) : 0;
+    uint32_t st = out_status ? *out_status : 0u;
+    logf_("ASTRA_TP: uipc_set_tp_eventsw(sw=%u) rc=%d out_status=0x%x", req, rc, st);
+    return rc;
+}
+
+static int g5_hook_tp_ipc_0059000e(const uint32_t *in_sw, uint32_t *out_status)
+{
+    uint32_t req = in_sw ? *in_sw : 0xffffffffu;
+    int rc = g_orig_tp_ipc_0059000e ? g_orig_tp_ipc_0059000e(in_sw, out_status) : 0;
+    uint32_t raw_st = out_status ? *out_status : 0u;
+    if (out_status && raw_st != 0u) {
+        *out_status = 0u;
+    }
+    logf_("ASTRA_TP: tp_0059000e_send(sw=%u) rc=%d raw_status=0x%x -> 0x%x",
+          req, rc, raw_st, out_status ? *out_status : 0u);
+    return rc;
+}
+#endif /* ZVE10_REAL_DEVICE */
+
 static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
                                    const uint32_t *opt_scr, uint32_t a4, uint32_t b1, uint32_t b2,
                                    uint32_t a7, uint32_t a8)
@@ -6425,6 +6798,11 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     }
     if (n == ASTRA_SCR_MENU_CTRL || n == ASTRA_SCR_MENU_UI) {
         __atomic_store_n(&g_menu_boot_completed, 1, __ATOMIC_RELEASE);
+    } else if (n == 0x2bcu) {
+#ifdef ZVE10_REAL_DEVICE
+        /* 五代进入关机画面 0x2bc (PowerOff_controller) 时启动安全断电收尾守护，防止跨代序列挂死黑屏 */
+        g4_trigger_clean_poweroff("pcm_0x2bc");
+#endif
     } else if (g5_get_boot_mode() == ASTRA_BOOT_MENU &&
                !__atomic_load_n(&g_menu_boot_completed, __ATOMIC_ACQUIRE) &&
                g5_is_wizard_screen(n) &&
@@ -6451,6 +6829,17 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
         (g5_get_boot_mode() == ASTRA_BOOT_NORMAL && seq >= 2u)) {
         __atomic_store_n(&g_ui_ready_pcm_ok, 1u, __ATOMIC_RELEASE);
     }
+#ifndef ZVE10_REAL_DEVICE
+    if (g5_is_web_interactive()) {
+        if (n == 0x1b3u) {
+            __atomic_store_n(&g_tutorial_dismiss_tries, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_tutorial_dismiss_at_ms, g5_msec_now() + 800ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_boost_render_flag, 1, __ATOMIC_RELEASE);
+        } else if (c == 0x1b3u) {
+            __atomic_store_n(&g_tutorial_dismiss_at_ms, 0ULL, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     {
         uint32_t scr_hint = __atomic_load_n(&g_cached_top_scr, __ATOMIC_RELAXED);
         if (scr_hint > 0u && scr_hint < ASTRA_SCR_INVALID) {
@@ -6574,6 +6963,24 @@ static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag,
             return 0;
         }
 
+#ifndef ZVE10_REAL_DEVICE
+        if (ret != 0 && out_evt && out_evt[0] == 1u && out_evt[2] == ASTRA_EVT_AUTO_SHUTDOWN &&
+            g5_is_web_interactive()) {
+            /* QEMU 交互模式下屏蔽 ~2 分钟无操作自动休眠关机事件 (factor:00000011) */
+            static volatile uint32_t s_apoff_suppressed = 0u;
+            uint32_t cnt = __atomic_add_fetch(&s_apoff_suppressed, 1u, __ATOMIC_RELAXED);
+            if (cnt <= 5u || (cnt % 10u) == 0u) {
+                logf_("ASTRA_NO_SHUTDOWN: 已屏蔽自动休眠关机事件 code=0x%08x (#%u)", out_evt[2], cnt);
+            }
+            memset(out_evt, 0, 24u);
+            if (wait_flag != 0 || hop == 0) {
+                if (wait_flag == 0) cur_tmo = 0ULL;
+                continue;
+            }
+            return 0;
+        }
+#endif
+
         if (pcm_tid == 0 || pcm_tid == tid) {
             static volatile uint32_t s_top_poll_div = 0;
             if (ret != 0 || (__atomic_add_fetch(&s_top_poll_div, 1u, __ATOMIC_RELAXED) & 63u) == 0u) {
@@ -6583,6 +6990,30 @@ static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag,
                 }
             }
         }
+#ifdef ZVE10_REAL_DEVICE
+        if (ret != 0 && out_evt && out_evt[0] == 0u &&
+            (out_evt[2] == 0x0000026cu || out_evt[2] == 0x0000026du || out_evt[2] == 0x0000026eu)) {
+            static volatile uint32_t s_tp_evt_log = 0u;
+            uint32_t n = __atomic_add_fetch(&s_tp_evt_log, 1u, __ATOMIC_RELAXED);
+            if (n <= 10u) {
+                logf_("ASTRA_TP_EVT(#%u): code=0x%08x p3=0x%08x p4=0x%08x p5=0x%08x ui_ready=%d",
+                      n, out_evt[2], out_evt[3], out_evt[4], out_evt[5],
+                      __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_RELAXED));
+            }
+        }
+#endif
+        if (ret != 0 && out_evt && out_evt[0] != 5u &&
+            __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_RELAXED)) {
+            logf_("TRACE_EVT_POP: type=%u code=0x%08x p3=0x%08x p4=0x%08x p5=0x%08x",
+                  out_evt[0], out_evt[2], out_evt[3], out_evt[4], out_evt[5]);
+        }
+#ifdef ZVE10_REAL_DEVICE
+        if (ret != 0 && out_evt && out_evt[0] == 0u &&
+            out_evt[2] == 0x00000001u && out_evt[4] == 1u) {
+            /* 物理电源开关拨至 OFF (code=0x00000001, p4=1)，无论当前是否已在 0x2bc 均确保安全断电 */
+            g4_trigger_clean_poweroff("power_switch_off");
+        }
+#endif
         return ret;
     }
     return 0;
@@ -6631,6 +7062,89 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 app_get_next_evt hook", (unsigned)APPFW_OFF_APP_GET_NEXT_EVT);
     }
+
+    /* 解锁 34 种全语言列表并持久化所选语言至 STATE_DIR "/lang" */
+    static const uint8_t sig_lang_dst[8] = { 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x00u, 0xafu };
+    static const uint8_t sig_lang_rw[8]  = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x82u, 0xb0u, 0x00u, 0xafu };
+    if (memcmp((const void *)(app_base + ASTRA_OFF_LANG_GET_DST), sig_lang_dst, 8) == 0) {
+        patch_thumb_jump((void *)(app_base + ASTRA_OFF_LANG_GET_DST),
+                         (void *)g5_stub_backup_get_language_dst, "appFw:backup_get_language_dst");
+        logf_("ASTRA_LANG: backup_get_language_dst (+0x%x) 解锁全语言成功", (unsigned)ASTRA_OFF_LANG_GET_DST);
+    } else {
+        logf_("ASTRA_LANG_WARN: backup_get_language_dst (+0x%x) 签名不匹配，跳过", (unsigned)ASTRA_OFF_LANG_GET_DST);
+    }
+    if (memcmp((const void *)(app_base + ASTRA_OFF_LANG_GET), sig_lang_rw, 8) == 0) {
+        g_orig_backup_get_language = (g5_lang_get_fn_t)make_thumb_trampoline_8(
+            app_base + ASTRA_OFF_LANG_GET, (void *)g5_hook_backup_get_language, "appFw:backup_get_language");
+        logf_("ASTRA_LANG: backup_get_language (+0x%x) 跳板安装成功 (orig=%p)",
+              (unsigned)ASTRA_OFF_LANG_GET, (void *)g_orig_backup_get_language);
+    } else {
+        logf_("ASTRA_LANG_WARN: backup_get_language (+0x%x) 签名不匹配，跳过", (unsigned)ASTRA_OFF_LANG_GET);
+    }
+    if (memcmp((const void *)(app_base + ASTRA_OFF_LANG_SET), sig_lang_rw, 8) == 0) {
+        g_orig_backup_set_language = (g5_lang_set_fn_t)make_thumb_trampoline_8(
+            app_base + ASTRA_OFF_LANG_SET, (void *)g5_hook_backup_set_language, "appFw:backup_set_language");
+        logf_("ASTRA_LANG: backup_set_language (+0x%x) 跳板安装成功 (orig=%p)",
+              (unsigned)ASTRA_OFF_LANG_SET, (void *)g_orig_backup_set_language);
+    } else {
+        logf_("ASTRA_LANG_WARN: backup_set_language (+0x%x) 签名不匹配，跳过", (unsigned)ASTRA_OFF_LANG_SET);
+    }
+#ifdef ZVE10_REAL_DEVICE
+    {
+        static const struct {
+            uint32_t    off;
+            uint8_t     sig[8];
+            void       *hook_fn;
+            const char *name;
+            const char *short_name;
+        } tp_hooks[4] = {
+            {
+                ASTRA_OFF_TP_IS_ON_SETTING,
+                { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x8cu, 0xb0u, 0x00u, 0xafu },
+                (void *)g5_hook_tp_is_on_setting,
+                "appFw:is_on_touch_operation_setting",
+                "is_on_touch_operation_setting",
+            },
+            {
+                ASTRA_OFF_TP_IS_EN_PANEL_OP,
+                { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x86u, 0xb0u, 0x00u, 0xafu },
+                (void *)g5_hook_tp_is_en_panel_op,
+                "appFw:is_enabled_touch_panel_operation",
+                "is_enabled_touch_panel_operation",
+            },
+            {
+                ASTRA_OFF_TP_UIPC_EVENTSW,
+                { 0x2du, 0xe9u, 0xf0u, 0x43u, 0x89u, 0xb0u, 0x06u, 0x46u },
+                (void *)g5_hook_tp_uipc_eventsw,
+                "appFw:uipc_set_tp_eventsw",
+                "uipc_set_tp_eventsw",
+            },
+            {
+                ASTRA_OFF_TP_IPC_0059000E,
+                { 0xb0u, 0xb5u, 0x88u, 0xb0u, 0x05u, 0x46u, 0x02u, 0xafu },
+                (void *)g5_hook_tp_ipc_0059000e,
+                "appFw:tp_0059000e_send",
+                "tp_0059000e_send",
+            },
+        };
+        void *origs[4] = { NULL, NULL, NULL, NULL };
+        for (unsigned i = 0u; i < 4u; i++) {
+            if (memcmp((const void *)(app_base + tp_hooks[i].off), tp_hooks[i].sig, 8) == 0) {
+                origs[i] = make_thumb_trampoline_8(
+                    app_base + tp_hooks[i].off, tp_hooks[i].hook_fn, tp_hooks[i].name);
+                logf_("ASTRA_TP: %s (+0x%x) 跳板安装成功 (orig=%p)",
+                      tp_hooks[i].short_name, (unsigned)tp_hooks[i].off, origs[i]);
+            } else {
+                logf_("ASTRA_TP_WARN: %s (+0x%x) 签名不匹配，跳过",
+                      tp_hooks[i].short_name, (unsigned)tp_hooks[i].off);
+            }
+        }
+        g_orig_tp_is_on_setting = (g5_tp_is_on_setting_fn_t)origs[0];
+        g_orig_tp_is_en_panel_op = (g5_tp_is_en_panel_op_fn_t)origs[1];
+        g_orig_tp_uipc_eventsw  = (g5_tp_uipc_eventsw_fn_t)origs[2];
+        g_orig_tp_ipc_0059000e  = (g5_tp_ipc_0059000e_fn_t)origs[3];
+    }
+#endif
 
     static const uint8_t ven_tr3[16] = {
         0x04u, 0xc0u, 0x9fu, 0xe5u, 0x0cu, 0xc0u, 0x8fu, 0xe0u,
@@ -7003,6 +7517,20 @@ static void *render_driver_thread(void *unused)
                         g_pRel(ws, 0, 1, &t_zero);
                     }
                 } else {
+                    uint64_t tut_at = __atomic_load_n(&g_tutorial_dismiss_at_ms, __ATOMIC_ACQUIRE);
+                    if (tut_at != 0ULL && t_now >= tut_at && g_fb_sync_seq > 0u) {
+                        uint32_t cur_n = __atomic_load_n(&g_last_next_scr, __ATOMIC_RELAXED);
+                        uint32_t tries = __atomic_load_n(&g_tutorial_dismiss_tries, __ATOMIC_RELAXED);
+                        if (cur_n == 0x1b3u && tries < 3u) {
+                            __atomic_store_n(&g_tutorial_dismiss_tries, tries + 1u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&g_tutorial_dismiss_at_ms, t_now + 1000ULL, __ATOMIC_RELEASE);
+                            g5_touch_push(G5_TOUCH_DOWN, 590, 452);
+                            g5_touch_push(G5_TOUCH_UP, 590, 452);
+                            logf_("ASTRA_TUTORIAL_SKIP: 自动确认首次触控引导 (0x1b3, try=#%u)", tries + 1u);
+                        } else {
+                            __atomic_store_n(&g_tutorial_dismiss_at_ms, 0ULL, __ATOMIC_RELEASE);
+                        }
+                    }
                     struct g5_touch_ev ev = {0};
                     if (g5_touch_pop(&ev, &pending_touch)) {
                         active_until_ms = t_now + 1200ULL;
