@@ -3120,6 +3120,11 @@ static int stub_mpr_log_queue_read(void)
     return -1;
 }
 
+#define ASTRA_LOG_MAX_BYTES (1024u * 1024u)
+static volatile int g_astra_debug_verbose = 0;
+static size_t       g_log_bytes_written   = 0;
+static int          g_log_capped          = 0;
+
 static int hook_pthread_create_tracker(pthread_t *thread, const pthread_attr_t *attr,
                                       void *(*start_routine)(void *), void *arg);
 
@@ -3152,7 +3157,9 @@ static void patch_libmpr_crash_guard(void)
         uintptr_t mpr_got_pthread = find_elf32_got_slot(mpr_base, "pthread_create");
         if (mpr_got_pthread != 0u) {
             logf_("RESOLVE: libmpr.so GOT[pthread_create] 动态解析偏移 0x%lx", (unsigned long)mpr_got_pthread);
-            hook_got_slot(mpr_base, mpr_got_pthread, (void *)hook_pthread_create_tracker, "libmpr.so GOT[pthread_create]");
+            if (g_astra_debug_verbose) {
+                hook_got_slot(mpr_base, mpr_got_pthread, (void *)hook_pthread_create_tracker, "libmpr.so GOT[pthread_create]");
+            }
         } else {
             logf_("RESOLVE_WARN: 未能在 libmpr.so PT_DYNAMIC 中定位 GOT[pthread_create]，跳过追踪以避免错写");
         }
@@ -3200,7 +3207,9 @@ static int hook_pthread_create_tracker(pthread_t *thread, const pthread_attr_t *
         w->orig_routine = start_routine;
         w->orig_arg = arg;
         w->lr = caller_lr;
-        return g_orig_pthread_create(thread, attr, thread_spawn_wrapper, w);
+        int rc = g_orig_pthread_create(thread, attr, thread_spawn_wrapper, w);
+        if (rc != 0) free(w);
+        return rc;
     }
     if (w) free(w);
     return g_orig_pthread_create ? g_orig_pthread_create(thread, attr, start_routine, arg) : -1;
@@ -3590,8 +3599,21 @@ static void logf_(const char *fmt, ...)
     if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
     buf[n++] = '\n';
     pthread_mutex_lock(&g_logmu);
-    write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
-    if (g_logfd >= 0) { (void)write(g_logfd, buf, n); /* 生产优化：去除 fsync，由内核 page cache 异步刷入 Flash，彻底消除 Flash I/O 阻塞 */ }
+    (void)write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
+    if (g_logfd >= 0) {
+        int is_critical = (strstr(buf, "CRASH") || strstr(buf, "POWEROFF") ||
+                           strstr(buf, "ABORT") || strstr(buf, "FALLBACK") ||
+                           strstr(buf, "ASSERT"));
+        if (g_astra_debug_verbose || is_critical || g_log_bytes_written < ASTRA_LOG_MAX_BYTES) {
+            ssize_t nw = write(g_logfd, buf, (size_t)n);
+            if (nw > 0) g_log_bytes_written += (size_t)nw;
+        } else if (!g_log_capped) {
+            g_log_capped = 1;
+            static const char cap_msg[] =
+                "[LOG_CAP] boot.log reached 1 MiB; routine logs suppressed (touch " STATE_DIR "/debug to disable cap)\n";
+            (void)write(g_logfd, cap_msg, sizeof(cap_msg) - 1u);
+        }
+    }
     pthread_mutex_unlock(&g_logmu);
 }
 
@@ -4604,7 +4626,9 @@ static void g4_handoff_real_device(void)
     uintptr_t libobj_got_pthread = find_elf32_got_slot(g4base, "pthread_create");
     if (libobj_got_pthread != 0u) {
         logf_("RESOLVE: libObj.so GOT[pthread_create] 动态解析偏移 0x%lx", (unsigned long)libobj_got_pthread);
-        hook_got_slot(g4base, libobj_got_pthread, (void *)hook_pthread_create_tracker, "libObj.so GOT[pthread_create]");
+        if (g_astra_debug_verbose) {
+            hook_got_slot(g4base, libobj_got_pthread, (void *)hook_pthread_create_tracker, "libObj.so GOT[pthread_create]");
+        }
     } else {
         logf_("RESOLVE_WARN: 未能在 libObj.so PT_DYNAMIC 中定位 GOT[pthread_create]，跳过追踪以避免错写");
     }
@@ -5236,7 +5260,9 @@ static void *astra_thread(void *unused)
             hook_got_slot(ob5_base, 0x0035548cu, (void *)g5_hook_ob5_open, "libOb5.so GOT[open]");
             hook_got_slot(ob5_base, 0x003553a0u, (void *)g5_hook_ob5_ioctl, "libOb5.so GOT[ioctl]");
             hook_got_slot(ob5_base, 0x003552a4u, (void *)g5_hook_ob5_close, "libOb5.so GOT[close]");
-            hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
+            if (g_astra_debug_verbose) {
+                hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
+            }
         } else {
             logf_("HOOK: 无法获取 libOb5.so 基址 (GetWS=%p)", (void *)g_pGetWS);
         }
@@ -5254,7 +5280,9 @@ static void *astra_thread(void *unused)
         if (g_pGetWS && dladdr((void *)g_pGetWS, &ob5_info) && ob5_info.dli_fbase) {
             uintptr_t ob5_base = (uintptr_t)ob5_info.dli_fbase;
             logf_("REAL_OB5: libOb5.so 基址 = 0x%lx，保留原生 GPU/LDEC/VDF 硬件通路", (unsigned long)ob5_base);
-            hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
+            if (g_astra_debug_verbose) {
+                hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
+            }
             install_real_ob5_observers(ob5_base, hMwf);
 #ifndef ZVE10_USB_SANDBOX
             g5_start_real_input_services(ob5_base);
@@ -7011,8 +7039,12 @@ static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag,
 #endif
         if (ret != 0 && out_evt && out_evt[0] != 5u &&
             __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_RELAXED)) {
-            logf_("TRACE_EVT_POP: type=%u code=0x%08x p3=0x%08x p4=0x%08x p5=0x%08x",
-                  out_evt[0], out_evt[2], out_evt[3], out_evt[4], out_evt[5]);
+            static volatile uint32_t s_trace_evt_cnt = 0u;
+            uint32_t tc = __atomic_add_fetch(&s_trace_evt_cnt, 1u, __ATOMIC_RELAXED);
+            if (g_astra_debug_verbose || tc <= 40u) {
+                logf_("TRACE_EVT_POP: type=%u code=0x%08x p3=0x%08x p4=0x%08x p5=0x%08x",
+                      out_evt[0], out_evt[2], out_evt[3], out_evt[4], out_evt[5]);
+            }
         }
 #ifdef ZVE10_REAL_DEVICE
         if (ret != 0 && out_evt && out_evt[0] == 0u &&
@@ -7763,10 +7795,17 @@ int Application_System_Init(void *arg)
     (void)mkdir("/media", 0777);
     (void)rmdir("/media/sdcard");
     (void)symlink("/mnt/sd", "/media/sdcard");
+    g_astra_debug_verbose = (access(STATE_DIR "/debug", F_OK) == 0) ? 1 : 0;
     struct stat log_st;
     if (stat(LOG_PATH, &log_st) == 0 && log_st.st_size > 512 * 1024) {
         (void)rename(LOG_PATH, LOG_DIR "/boot.prev.log");
+        g_log_bytes_written = 0;
+    } else if (stat(LOG_PATH, &log_st) == 0) {
+        g_log_bytes_written = (size_t)log_st.st_size;
+    } else {
+        g_log_bytes_written = 0;
     }
+    g_log_capped = 0;
     g_logfd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     snprintf(g_runid, sizeof g_runid, "R%08lx-%d", (unsigned long)time(NULL), (int)getpid());
 #ifdef ZVE10_REAL_DEVICE
