@@ -30,7 +30,7 @@ def patch_imdb(src_path: Path | None = None, out_path: Path | None = None):
 
     exclude = {
         'libUsbBusPower.so', 'libInfraUsbCmn.so', 'libsensapi.so', 'libUsbControl.so',
-        'libBusPower.so', 'libHotplug.so', 'libInfraCrypt.so', 'libInfraMediaPwrMgr.so',
+        'libHotplug.so', 'libInfraCrypt.so', 'libInfraMediaPwrMgr.so',
         'libNetServiceTethering.so', 'libTetheringResource.so',
         '/usr/kmod/liro.ko',
     }

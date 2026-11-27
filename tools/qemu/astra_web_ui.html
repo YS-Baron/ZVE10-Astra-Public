@@ -362,6 +362,11 @@
       let pointerDown = false;
       let lastMoveMs = 0;
       let lastHover = { x: 320, y: 240 };
+      let downPt = { x: 320, y: 240 };
+      let dragActive = false;
+      /* 菜单/列表控件把“按下后微移”当成拖拽并取消点击；超过阈值才发 MOVE */
+      const MOVE_SLOP_PX = 12;
+      const MOVE_MIN_INTERVAL_MS = 28;
 
       function mapToLcd(clientX, clientY) {
         const rect = canvas.getBoundingClientRect();
@@ -412,7 +417,9 @@
         canvas.focus({ preventScroll: true });
         try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
         pointerDown = true;
+        dragActive = false;
         const pt = mapToLcd(e.clientX, e.clientY);
+        downPt = { x: pt.x, y: pt.y };
         lastHover = { x: pt.x, y: pt.y };
         showRipple(pt.pctX, pt.pctY, true);
         sendTouch('down', pt.x, pt.y);
@@ -426,9 +433,15 @@
           return;
         }
         e.preventDefault();
-        const now = performance.now();
+        const dx = pt.x - downPt.x;
+        const dy = pt.y - downPt.y;
+        if (!dragActive && (dx * dx + dy * dy) >= (MOVE_SLOP_PX * MOVE_SLOP_PX)) {
+          dragActive = true;
+        }
         showRipple(pt.pctX, pt.pctY, true);
-        if (now - lastMoveMs >= 28) {
+        if (!dragActive) return;
+        const now = performance.now();
+        if (now - lastMoveMs >= MOVE_MIN_INTERVAL_MS) {
           lastMoveMs = now;
           sendTouch('move', pt.x, pt.y);
         }
@@ -440,7 +453,11 @@
         ripple.classList.remove('active');
         try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
         const pt = mapToLcd(e.clientX, e.clientY);
-        sendTouch('up', pt.x, pt.y);
+        /* 未形成拖拽时，抬起坐标锁回按下点，避免松手微移打到别的控件 */
+        const upX = dragActive ? pt.x : downPt.x;
+        const upY = dragActive ? pt.y : downPt.y;
+        dragActive = false;
+        sendTouch('up', upX, upY);
       }
 
       canvas.addEventListener('pointerup', endPointer);
@@ -566,6 +583,10 @@
             statusText.textContent = st.status_text || st.phase;
             bootStageLabel.textContent = st.status_text || '正在启动系统…';
             touchReadout.textContent = `触控回执: ${st.touch_ack} / ${st.touch_sent}`;
+            if (typeof st.frame_seq === 'number' && st.frame_seq < frameSeq) {
+              frameSeq = 0;
+              if (streamAbort) streamAbort.abort();
+            }
             if (st.frame_seq > 0) bootOverlay.hidden = true;
             if (Array.isArray(st.logs)) {
               const nearBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 24;

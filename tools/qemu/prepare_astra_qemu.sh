@@ -9,6 +9,7 @@ WORK="${ZVE10_QEMU_WORK:-$ROOT/work}"
 ASTRA_DIR="$WORK/initramfs-astra"
 BUILD_OUT="${ZVE10_BUILD_OUT:-$REPO_ROOT/build_out}"
 G5_SHARE="${ZVE10_G5_SHARE:-$REPO_ROOT/firmware/gen5/share/app}"
+G5_REMOTE_BOARD="$REPO_ROOT/firmware/gen5/lib/libInfraAppRemoteBoard.so"
 
 echo "========================================================"
 echo "  Preparing ZV-E10 Gen 5 ASTRA QEMU Initramfs Tree"
@@ -21,6 +22,11 @@ fi
 
 if [ ! -f "$BUILD_OUT/appFw.so" ]; then
     echo "[ERROR] $BUILD_OUT/appFw.so not found!"
+    exit 1
+fi
+
+if [ ! -f "$G5_REMOTE_BOARD" ]; then
+    echo "[ERROR] 缺少五代遥控板库，请用 ZV-1M2 固件解包目录运行 tools/build/prepare_inputs.py"
     exit 1
 fi
 
@@ -49,8 +55,14 @@ cp -f "$BUILD_OUT/libmp5.so" "$ASTRA_DIR/usr/lib/libmp5.so"
 cp -f "$BUILD_OUT/libObjShim.so" "$ASTRA_DIR/usr/lib/libObjShim.so"
 cp -f "$BUILD_OUT/AdjChkConfig.so" "$ASTRA_DIR/usr/lib/AdjChkConfig.so"
 cp -f "$BUILD_OUT/appFw.so" "$ASTRA_DIR/usr/lib/appFw.so"
-[ -f "$ASTRA_DIR/setting/Backup.bin" ] && cp -f "$ASTRA_DIR/setting/Backup.bin" "$ASTRA_DIR/setting/BACKUP.BIN"
-[ -f "$ASTRA_DIR/setting/Backup.bak" ] && cp -f "$ASTRA_DIR/setting/Backup.bak" "$ASTRA_DIR/setting/BACKUP.BAK"
+cp -f "$G5_REMOTE_BOARD" "$ASTRA_DIR/usr/lib/libInfraAppRemoteBoard.so"
+# Case-insensitive hosts (e.g. macOS APFS) treat Backup.bin and BACKUP.BIN as one file.
+if [ -f "$ASTRA_DIR/setting/Backup.bin" ] && [ ! -e "$ASTRA_DIR/setting/BACKUP.BIN" ]; then
+    cp -f "$ASTRA_DIR/setting/Backup.bin" "$ASTRA_DIR/setting/BACKUP.BIN"
+fi
+if [ -f "$ASTRA_DIR/setting/Backup.bak" ] && [ ! -e "$ASTRA_DIR/setting/BACKUP.BAK" ]; then
+    cp -f "$ASTRA_DIR/setting/Backup.bak" "$ASTRA_DIR/setting/BACKUP.BAK"
+fi
 
 # 4. 创建五代引擎软链接与调试跳板白名单
 echo "[4/6] Creating UXEngine & GRM symlinks and LeakTracer preload stub..."
@@ -102,6 +114,7 @@ load /usr/kmod/kikilog.ko
 load /usr/kmod/stream.ko
 load /usr/kmod/stream2.ko
 load /usr/kmod/dmm.ko DmmConfig=/setting/DmmConfig.bin
+load /usr/kmod/upm.ko
 load /usr/kmod/grm_ma.ko
 load /usr/kmod/grm_gles.ko
 
@@ -109,6 +122,10 @@ for spec in 'uipc 251 207' 'backup 251 208' 'dmpgles2 248 29' 'stream 249 7' 'st
     set -- $spec
     [ -e /dev/"$1" ] || mknod /dev/"$1" c "$2" "$3"
 done
+
+# devno.ko 将 KikiLog 注册为字符设备 248:10，用户态通过此路径打开。
+mkdir -p /dev/usb
+[ -e /dev/usb/kikilog ] || mknod /dev/usb/kikilog c 248 10
 
 echo "PRE_BOOT CHECK: mode=$(cat /setting/mode/dmode) preload=$(cat /setting/mode/preload)"
 echo "PRE_BOOT LINK: $(ls -l /usr/tool/LeakTracer.so)"

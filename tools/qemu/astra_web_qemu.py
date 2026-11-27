@@ -417,6 +417,7 @@ class AstraQemuController:
             cmdline = (
                 "console=ttyAM0,115200n8 cfg.uart=1 mem=1G@0 "
                 "memrsv=0x1A5E000@0x02E68000 memrsv=128M@0x20000000:uc "
+                "memrsv=64M@0x3C000000:uc "
                 f"rdinit=/init loglevel=4 web_ui=1 astra_boot={boot_mode}"
             )
             cmd = [
@@ -739,7 +740,8 @@ class AstraQemuController:
         cy = max(0, min(self.height - 1, int(y)))
         if op_up == "TAP":
             self.send_uart_line(f"TOUCH DOWN {cx} {cy}")
-            time.sleep(0.08)
+            # 菜单列表点击需要略长按压；过短会被控件当成无效点
+            time.sleep(0.12)
             self.send_uart_line(f"TOUCH UP {cx} {cy}")
             sent_delta = 2
         else:
