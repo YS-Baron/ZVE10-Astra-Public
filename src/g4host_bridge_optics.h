@@ -155,11 +155,11 @@ static g4optics_mwf_acquire_fn g4optics_real_mwf_acquire = NULL;
 static g4optics_mwf_release_fn g4optics_real_mwf_release = NULL;
 static uintptr_t g4optics_saved_app_base = 0;
 static uintptr_t g4optics_saved_mwf_base = 0;
-static int g4optics_intercept_count_lens = 0;
-static int g4optics_intercept_count_remote = 0;
-static int g4optics_intercept_release_count_lens = 0;
-static int g4optics_intercept_release_count_remote = 0;
-static bool g4optics_lens_broadcast_done = false;
+static volatile int g4optics_intercept_count_lens = 0;
+static volatile int g4optics_intercept_count_remote = 0;
+static volatile int g4optics_intercept_release_count_lens = 0;
+static volatile int g4optics_intercept_release_count_remote = 0;
+static volatile int g4optics_lens_broadcast_done = 0;
 
 /* 默认合规 E 卡口标准镜头参数（Sony E PZ 16-50mm F3.5-5.6 OSS，SEL1650 标准套头标定数据） */
 static const g4optics_lens_rom_param_t g4optics_default_sel1650_rom = {
@@ -245,7 +245,7 @@ static inline void g4optics_query_g4_lens_communicator(void)
 static inline void g4optics_broadcast_lens_information(uintptr_t app_base)
 {
     (void)app_base;
-    if (g4optics_lens_broadcast_done) {
+    if (__atomic_exchange_n(&g4optics_lens_broadcast_done, 1, __ATOMIC_ACQ_REL) != 0) {
         return;
     }
 
@@ -279,8 +279,6 @@ static inline void g4optics_broadcast_lens_information(uintptr_t app_base)
                      payload.cur_f_number / 100,
                      (payload.cur_f_number % 100) / 10);
     }
-
-    g4optics_lens_broadcast_done = true;
 }
 
 /* ========================================================================= */
@@ -302,19 +300,19 @@ static int g4optics_hook_release(void *this_ptr)
         uint32_t acsr_id = *(uint32_t *)((uintptr_t)this_ptr + 4);
 
         if (acsr_id == G4OPTICS_ACSR_ID_LENS) {
-            g4optics_intercept_release_count_lens++;
-            if (g4optics_intercept_release_count_lens <= 5 || (g4optics_intercept_release_count_lens % 100 == 0)) {
+            int cnt = __atomic_add_fetch(&g4optics_intercept_release_count_lens, 1, __ATOMIC_RELAXED);
+            if (cnt <= 5 || (cnt % 100 == 0)) {
                 g4optics_log("[G4OPTICS] 拦截 acsr_id[48] (Lens/Hotshoe) Release() -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             g4optics_intercept_release_count_lens);
+                             cnt);
             }
             return G4OPTICS_MWF_SUCCESS;
         }
 
         if (acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
-            g4optics_intercept_release_count_remote++;
-            if (g4optics_intercept_release_count_remote <= 5 || (g4optics_intercept_release_count_remote % 100 == 0)) {
+            int cnt = __atomic_add_fetch(&g4optics_intercept_release_count_remote, 1, __ATOMIC_RELAXED);
+            if (cnt <= 5 || (cnt % 100 == 0)) {
                 g4optics_log("[G4OPTICS] 拦截 acsr_id[400] (RemoteBoard) Release() -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             g4optics_intercept_release_count_remote);
+                             cnt);
             }
             return G4OPTICS_MWF_SUCCESS;
         }
@@ -344,10 +342,10 @@ static int g4optics_hook_acquire(void *this_ptr, void *p_msg, int act, bool wait
         uint32_t acsr_id = *(uint32_t *)((uintptr_t)this_ptr + 4);
 
         if (acsr_id == G4OPTICS_ACSR_ID_LENS) {
-            g4optics_intercept_count_lens++;
-            if (g4optics_intercept_count_lens <= 5 || (g4optics_intercept_count_lens % 100 == 0)) {
+            int cnt = __atomic_add_fetch(&g4optics_intercept_count_lens, 1, __ATOMIC_RELAXED);
+            if (cnt <= 5 || (cnt % 100 == 0)) {
                 g4optics_log("[G4OPTICS] 拦截 acsr_id[48] (Lens/Hotshoe) Acquire(act=%d) -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             act, g4optics_intercept_count_lens);
+                             act, cnt);
             }
             /* 伴随触发镜头信息广播与 AFADO0 硬件拓扑引脚使能 */
             g4optics_broadcast_lens_information(g4optics_saved_app_base);
@@ -355,10 +353,10 @@ static int g4optics_hook_acquire(void *this_ptr, void *p_msg, int act, bool wait
         }
 
         if (acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
-            g4optics_intercept_count_remote++;
-            if (g4optics_intercept_count_remote <= 5 || (g4optics_intercept_count_remote % 100 == 0)) {
+            int cnt = __atomic_add_fetch(&g4optics_intercept_count_remote, 1, __ATOMIC_RELAXED);
+            if (cnt <= 5 || (cnt % 100 == 0)) {
                 g4optics_log("[G4OPTICS] 拦截 acsr_id[400] (RemoteBoard) Acquire(act=%d) -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             act, g4optics_intercept_count_remote);
+                             act, cnt);
             }
             return G4OPTICS_MWF_SUCCESS;
         }

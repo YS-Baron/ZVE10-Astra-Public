@@ -73,8 +73,8 @@
 
 /*
  * glibc 2.11 的 dladdr 会经 libdl 的 dlfcn hook 跳到映射末尾（0x04079000）并再次故障。
- * 这里用 /proc/self/maps 解析装载基址，覆盖本文件里的全部 dladdr 调用。
- * dli_fbase 取该文件最低映射起点，与 get_module_base_maps 一致。
+ * 这里用单遍扫描 /proc/self/maps 解析装载基址，覆盖本文件里的全部 dladdr 调用。
+ * dli_fbase 取该文件连续映射的最低起点，与 get_module_base_maps 一致。
  */
 static int safe_dladdr(const void *addr, Dl_info *info)
 {
@@ -87,8 +87,12 @@ static int safe_dladdr(const void *addr, Dl_info *info)
     char line[512];
     size_t llen = 0;
     uintptr_t target = (uintptr_t)addr;
+    char cur_path[256];
+    cur_path[0] = '\0';
+    uintptr_t cur_base = 0;
     char hit_path[256];
     hit_path[0] = '\0';
+    uintptr_t hit_base = 0;
     int have = 0;
 
     for (;;) {
@@ -104,52 +108,29 @@ static int safe_dladdr(const void *addr, Dl_info *info)
             path[0] = '\0';
             if (sscanf(line, "%lx-%lx %*s %*x %*s %*s %255s", &start, &end, path) < 2)
                 continue;
-            if (!have && target >= start && target < end && path[0]) {
-                memcpy(hit_path, path, sizeof(hit_path));
-                have = 1;
+            if (path[0]) {
+                if (strcmp(path, cur_path) != 0) {
+                    memcpy(cur_path, path, sizeof(cur_path));
+                    cur_base = (uintptr_t)start;
+                }
+                if (target >= start && target < end) {
+                    memcpy(hit_path, cur_path, sizeof(hit_path));
+                    hit_base = cur_base;
+                    have = 1;
+                    break;
+                }
             }
         }
-    }
-    if (!have) {
-        close(fd);
-        return 0;
-    }
-
-    if (lseek(fd, 0, SEEK_SET) < 0) {
-        close(fd);
-        return 0;
-    }
-    llen = 0;
-    uintptr_t base = 0;
-    int base_set = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n <= 0) break;
-        for (ssize_t i = 0; i < n; i++) {
-            if (llen + 1 < sizeof(line)) line[llen++] = buf[i];
-            if (buf[i] != '\n') continue;
-            line[llen] = '\0';
-            llen = 0;
-            unsigned long start = 0;
-            char path[256];
-            path[0] = '\0';
-            if (sscanf(line, "%lx-%*x %*s %*x %*s %*s %255s", &start, path) < 1)
-                continue;
-            if (strcmp(path, hit_path) != 0) continue;
-            base = (uintptr_t)start;
-            base_set = 1;
-            break;
-        }
-        if (base_set) break;
+        if (have) break;
     }
     close(fd);
-    if (!base_set) return 0;
+    if (!have || !hit_base) return 0;
 
     static char names[4][256];
     static unsigned slot;
-    unsigned s = slot++ & 3u;
+    unsigned s = __atomic_fetch_add(&slot, 1u, __ATOMIC_RELAXED) & 3u;
     memcpy(names[s], hit_path, sizeof(names[s]));
-    info->dli_fbase = (void *)base;
+    info->dli_fbase = (void *)hit_base;
     info->dli_fname = names[s];
     return 1;
 }
@@ -3156,11 +3137,25 @@ static void patch_libmpr_crash_guard(void)
         }
     }
     if (mpr_base) {
-        /* 在 0x007eed8c 安装 Thumb 跳转桩直接返回 -1 */
-        patch_thumb_jump((void *)(mpr_base + 0x007eed8cu + 1u), (void *)stub_mpr_log_queue_read, "libmpr:log_queue_read");
-        hook_got_slot(mpr_base, 0x00c49994u, (void *)hook_pthread_create_tracker, "libmpr.so GOT[pthread_create]");
-        logf_("CRASH_GUARD: 成功安装 libmpr.so 段错误免疫桩与 pthread 追踪 (mpr_base=0x%lx target=0x%lx -> return -1)",
-              (unsigned long)mpr_base, (unsigned long)(mpr_base + 0x007eed8cu));
+        static const uint8_t exp_mpr_log_q[8] = {
+            0x80u, 0xb5u, 0x00u, 0xafu, 0xbdu, 0xe8u, 0x80u, 0x40u
+        };
+        const uintptr_t log_q_va = mpr_base + 0x007eed8cu;
+        if (memcmp((const void *)log_q_va, exp_mpr_log_q, sizeof(exp_mpr_log_q)) == 0) {
+            /* 在 0x007eed8c 安装 Thumb 跳转桩直接返回 -1 */
+            patch_thumb_jump((void *)(log_q_va + 1u), (void *)stub_mpr_log_queue_read, "libmpr:log_queue_read");
+            logf_("CRASH_GUARD: 成功安装 libmpr.so 段错误免疫桩 (mpr_base=0x%lx target=0x%lx -> return -1)",
+                  (unsigned long)mpr_base, (unsigned long)log_q_va);
+        } else {
+            logf_("CRASH_GUARD_WARN: libmpr.so +0x7eed8c 前言字节不匹配，跳过 log_queue_read 补丁");
+        }
+        uintptr_t mpr_got_pthread = find_elf32_got_slot(mpr_base, "pthread_create");
+        if (mpr_got_pthread != 0u) {
+            logf_("RESOLVE: libmpr.so GOT[pthread_create] 动态解析偏移 0x%lx", (unsigned long)mpr_got_pthread);
+            hook_got_slot(mpr_base, mpr_got_pthread, (void *)hook_pthread_create_tracker, "libmpr.so GOT[pthread_create]");
+        } else {
+            logf_("RESOLVE_WARN: 未能在 libmpr.so PT_DYNAMIC 中定位 GOT[pthread_create]，跳过追踪以避免错写");
+        }
     } else {
         logf_("CRASH_GUARD_WARN: 未能定位 libmpr.so 基址");
     }
@@ -5153,6 +5148,30 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 
 static void g5_install_menu_boot_hooks(uintptr_t app_base);
 
+static void cache_ws_pointer_syms(void *hOb5)
+{
+    g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU");
+    if (!g_pGetWS) g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceEv");
+    g_pPress = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(
+        hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimdf");
+    if (!g_pPress) {
+        g_pPress = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(
+            hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
+    }
+    g_pMove = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(
+        hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimdf");
+    if (!g_pMove) {
+        g_pMove = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(
+            hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
+    }
+    g_pRel = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(
+        hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimdf");
+    if (!g_pRel) {
+        g_pRel = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(
+            hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
+    }
+}
+
 static void *astra_thread(void *unused)
 {
     (void)unused;
@@ -5199,10 +5218,11 @@ static void *astra_thread(void *unused)
 
     /* 核心图形护航：仅 QEMU 模式下接管 GPE 软光栅、Present、LDEC 与 GL；真机交由原生硬件驱动 */
     if (hOb5) {
+        /* 提前缓存 WidgetSystem 指针（同-hash 改名后为 ...MsecTimdf，保留 TimeE 回退） */
+        cache_ws_pointer_syms(hOb5);
 #ifndef ZVE10_REAL_DEVICE
         Dl_info ob5_info = {0};
-        void *pGetGE = dlsym(hOb5, "_ZN2ux6gfxeng14GraphicsEngine15sys_getInstanceFU");
-        if (pGetGE && dladdr(pGetGE, &ob5_info) && ob5_info.dli_fbase) {
+        if (g_pGetWS && dladdr((void *)g_pGetWS, &ob5_info) && ob5_info.dli_fbase) {
             uintptr_t ob5_base = (uintptr_t)ob5_info.dli_fbase;
             logf_("HOOK: libOb5.so 基址 = 0x%lx，开始安装 GPE 软光栅与 Present 接管...", (unsigned long)ob5_base);
             patch_thumb_jump((void *)(ob5_base + 0x12cc80), (void *)g5_hook_present, "libOb5:rm_present");
@@ -5218,36 +5238,23 @@ static void *astra_thread(void *unused)
             hook_got_slot(ob5_base, 0x003552a4u, (void *)g5_hook_ob5_close, "libOb5.so GOT[close]");
             hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
         } else {
-            logf_("HOOK: 无法获取 libOb5.so 基址 (pGetGE=%p)", pGetGE);
+            logf_("HOOK: 无法获取 libOb5.so 基址 (GetWS=%p)", (void *)g_pGetWS);
         }
 
-        /* 提前在主线程中缓存 WidgetSystem 符号，避免辅助线程频繁调用 dlopen/dlsym 争抢锁 */
-        g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU");
-        if (!g_pGetWS) g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceEv");
         g_pUpdateCurTime = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem17updateCurrentTimeEv");
         g_pProcessEvent  = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem12processEventEv");
         g_pUpdateFrame   = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem11updateFrameEv");
         g_pNotifyDraw    = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem10notifyDrawEv");
-        g_pPress         = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
-        g_pMove          = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
-        g_pRel           = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
         __sync_synchronize();
         g_ws_syms_ready = 1;
         logf_("SYM_CACHE: WidgetSystem 符号已缓存 (GetWS=%p Update=%p Notify=%p Press=%p)",
               (void *)g_pGetWS, (void *)g_pUpdateFrame, (void *)g_pNotifyDraw, (void *)g_pPress);
 #else
-        g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU");
-        if (!g_pGetWS) g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceEv");
-        g_pPress = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
-        g_pMove  = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
-        g_pRel   = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
         Dl_info ob5_info = {0};
         if (g_pGetWS && dladdr((void *)g_pGetWS, &ob5_info) && ob5_info.dli_fbase) {
             uintptr_t ob5_base = (uintptr_t)ob5_info.dli_fbase;
             logf_("REAL_OB5: libOb5.so 基址 = 0x%lx，保留原生 GPU/LDEC/VDF 硬件通路", (unsigned long)ob5_base);
             hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
-            uintptr_t fsys_base = get_module_base_maps("libFsys5.so");
-            if (fsys_base) hook_got_slot(fsys_base, 0x0008d02cu, (void *)hook_pthread_create_tracker, "libFsys5.so GOT[pthread_create]");
             install_real_ob5_observers(ob5_base, hMwf);
 #ifndef ZVE10_USB_SANDBOX
             g5_start_real_input_services(ob5_base);
