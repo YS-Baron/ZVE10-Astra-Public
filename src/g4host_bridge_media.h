@@ -77,7 +77,7 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4MEDIA_OFF_RPC_12001              0x02b73424u /* MediaDetect::StartTemp (Cmd 0x12001) */
 #define G4MEDIA_OFF_RPC_12002              0x02b734d8u /* MediaDetect::StopTemp (Cmd 0x12002) */
 #define G4MEDIA_OFF_MOUNT                  0x02b7358cu /* MediaMount::Mount (Cmd 0x21000) */
-#define G4MEDIA_OFF_GET_STATUS             0x02b73700u /* MediaMount::GetStatus (五代 0x11002 -> 四代 0x11003) */
+#define G4MEDIA_OFF_GET_STATUS             0x02b73700u /* MediaMount::GetStatus (ZV-E10 与 ZV-1M2 均为 0x11002，禁止改写为 0x11003) */
 #define G4MEDIA_OFF_GET_STATUS_CMD_LIT     0x02b737e8u /* GetStatus 字面量池中的命令字 (0x11002) */
 #define G4MEDIA_OFF_CMD_11009              0x02b73800u /* MediaMount::Cmd_11009 (exec_mount 前置校验) */
 #define G4MEDIA_OFF_CMD_11008              0x02b738c8u /* MediaMount::Cmd_11008 (设备路径名查询) */
@@ -117,7 +117,7 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4MEDIA_TARGET_MEDIA_DETECT        0x00af816fu /* 四代 libInfraMediaDetect.so MWF 目标 ID */
 #define G4MEDIA_CMD_GET_INOUT_STATUS       0x00011002u /* 四代 MediaDetect::GetInOutStatus (min_sz=0x18) */
 #define G4MEDIA_CMD_GET_STATUS_G5          0x00011002u /* 五代 MediaMount::GetStatus */
-#define G4MEDIA_CMD_GET_STATUS_G4          0x00011003u /* 四代 MediaMount::GetStatus */
+#define G4MEDIA_CMD_GET_STATUS_G4          0x00011002u /* 四代 ZV-E10 libInfraMediaMount.so::DispatchCommand 实测 0x1002=GetStatus, 0x1003=SetMediaPower */
 #define G4MEDIA_G4_MEDIA_ID_SD_DEFAULT     0x00001000u /* 四代真实 Slot1 SD 卡默认 media_id (0x4000 为 /nondev/simulate) */
 #define G4MEDIA_G4_MEDIA_ID_SIMULATE_DEF   0x00004000u /* /nondev/simulate 典型 media_id */
 #define G4MEDIA_FALLBACK_DCF_HANDLE        0x40000002u
@@ -1315,7 +1315,7 @@ static void g4media_hook_mount(uint32_t *media_id_in, uint32_t *status_out)
     }
 }
 
-/** 6. GetStatus (0x02b73700) — 已将命令字字面量从 0x11002 修补为 0x11003 */
+/** 6. GetStatus (0x02b73700) — ZV-E10 四代 libInfraMediaMount.so 仍以 0x11002 为 GetStatus */
 static void g4media_hook_get_status(uint32_t *media_id_in, g4media_get_status_out_t *out)
 {
     uint32_t media_id = media_id_in ? *media_id_in : 0u;
@@ -1325,7 +1325,7 @@ static void g4media_hook_get_status(uint32_t *media_id_in, g4media_get_status_ou
     if (!out) {
         return;
     }
-    logf_("G4_MEDIA: GetStatus(0x%x, 0x11003) 原返回: status=%u mounted=%u bad=%u wp=%u ro=%u drv=%u",
+    logf_("G4_MEDIA: GetStatus(0x%x, 0x11002) 原返回: status=%u mounted=%u bad=%u wp=%u ro=%u drv=%u",
           media_id, out->status, (unsigned)out->mounted, (unsigned)out->badblk,
           (unsigned)out->wp, (unsigned)out->ro, out->drv_id);
 
@@ -1883,16 +1883,17 @@ static inline void init_bridge_media(uintptr_t app_base, uintptr_t mpr_base)
     g4media_orig_mount = (g4media_mount_fn_t)g4media_install_tramp8(
         app_base + G4MEDIA_OFF_MOUNT, sig_mount, (void *)g4media_hook_mount, "appFw:Mount_0x21000");
 
-    /* 修补 GetStatus 命令字: 五代 0x11002 -> 四代 GetStatus 0x11003 */
+    /* ZV-E10 libInfraMediaMount.so DispatchCommand 实测: 0x1002=GetStatus, 0x1003=SetMediaPower；
+     * 严禁把 0x02b737e8 字面量改成 0x11003，仅只读校验其保持 0x00011002。 */
     uintptr_t status_lit_va = app_base + G4MEDIA_OFF_GET_STATUS_CMD_LIT;
     if (*(const volatile uint32_t *)status_lit_va == G4MEDIA_CMD_GET_STATUS_G5) {
-        g4media_patch_u32(status_lit_va, G4MEDIA_CMD_GET_STATUS_G4, "appFw:GetStatus_cmd_0x11003");
+        logf_("G4_MEDIA: GetStatus lit @ %p 保持 0x00011002 (ZV-E10 GetStatus 原生命令字)", (void *)status_lit_va);
     } else {
-        logf_("G4_MEDIA_WARN: GetStatus lit @ %p = 0x%08x (非 0x11002)，跳过改写",
+        logf_("G4_MEDIA_WARN: GetStatus lit @ %p = 0x%08x (非预期 0x00011002)",
               (void *)status_lit_va, *(const volatile uint32_t *)status_lit_va);
     }
     g4media_orig_get_status = (g4media_get_status_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_GET_STATUS, sig_status, (void *)g4media_hook_get_status, "appFw:GetStatus_0x11003");
+        app_base + G4MEDIA_OFF_GET_STATUS, sig_status, (void *)g4media_hook_get_status, "appFw:GetStatus_0x11002");
 
     g4media_orig_cmd_11009 = (g4media_cmd11009_fn_t)g4media_install_tramp8(
         app_base + G4MEDIA_OFF_CMD_11009, sig_11009, (void *)g4media_hook_cmd_11009, "appFw:Cmd_11009");

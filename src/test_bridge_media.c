@@ -731,10 +731,10 @@ int main(void)
     init_bridge_media(base, 0x1000u);
     TEST_ASSERT(s_tramp_count == 16);
     TEST_ASSERT(s_patch_jump_count == 1);
-    TEST_ASSERT(*(uint32_t *)(fake_app + G4MEDIA_OFF_GET_STATUS_CMD_LIT) == G4MEDIA_CMD_GET_STATUS_G4);
+    TEST_ASSERT(*(uint32_t *)(fake_app + G4MEDIA_OFF_GET_STATUS_CMD_LIT) == G4MEDIA_CMD_GET_STATUS_G5);
     /* v36 撤回 0x02b8af5e bne->NOP 补丁，保留原厂指令防止走双卡分支 */
     TEST_ASSERT(*(uint16_t *)(fake_app + G4MEDIA_OFF_ALLOW_REC_BNE) == 0xd10au);
-    printf("[PASS 3] 16 个跳板装载 (含 InitMedia)、GetStatus 0x11002->0x11003 及 0x02b8af5e 原指令保留通过\n");
+    printf("[PASS 3] 16 个跳板装载 (含 InitMedia)、GetStatus 保持 0x11002 及 0x02b8af5e 原指令保留通过\n");
 
     /* 4. QEMU/无 libInfraFsys.so 模式行为验证 (绝不伪造卡，空槽联锁返回 0) */
     g4media_orig_notify_media_status = mock_orig_notify;
