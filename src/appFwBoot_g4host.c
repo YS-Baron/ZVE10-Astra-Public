@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -69,6 +70,90 @@
 
 /* 四代原始入口在四代 libObj.so 中的新名字（elf_samehash_rename.py 产物） */
 #define G4_ORIG_INIT  "Application_System_InjS"
+
+/*
+ * glibc 2.11 的 dladdr 会经 libdl 的 dlfcn hook 跳到映射末尾（0x04079000）并再次故障。
+ * 这里用 /proc/self/maps 解析装载基址，覆盖本文件里的全部 dladdr 调用。
+ * dli_fbase 取该文件最低映射起点，与 get_module_base_maps 一致。
+ */
+static int safe_dladdr(const void *addr, Dl_info *info)
+{
+    if (!info) return 0;
+    memset(info, 0, sizeof(*info));
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return 0;
+
+    char buf[1024];
+    char line[512];
+    size_t llen = 0;
+    uintptr_t target = (uintptr_t)addr;
+    char hit_path[256];
+    hit_path[0] = '\0';
+    int have = 0;
+
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            if (llen + 1 < sizeof(line)) line[llen++] = buf[i];
+            if (buf[i] != '\n') continue;
+            line[llen] = '\0';
+            llen = 0;
+            unsigned long start = 0, end = 0;
+            char path[256];
+            path[0] = '\0';
+            if (sscanf(line, "%lx-%lx %*s %*x %*s %*s %255s", &start, &end, path) < 2)
+                continue;
+            if (!have && target >= start && target < end && path[0]) {
+                memcpy(hit_path, path, sizeof(hit_path));
+                have = 1;
+            }
+        }
+    }
+    if (!have) {
+        close(fd);
+        return 0;
+    }
+
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return 0;
+    }
+    llen = 0;
+    uintptr_t base = 0;
+    int base_set = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            if (llen + 1 < sizeof(line)) line[llen++] = buf[i];
+            if (buf[i] != '\n') continue;
+            line[llen] = '\0';
+            llen = 0;
+            unsigned long start = 0;
+            char path[256];
+            path[0] = '\0';
+            if (sscanf(line, "%lx-%*x %*s %*x %*s %*s %255s", &start, path) < 1)
+                continue;
+            if (strcmp(path, hit_path) != 0) continue;
+            base = (uintptr_t)start;
+            base_set = 1;
+            break;
+        }
+        if (base_set) break;
+    }
+    close(fd);
+    if (!base_set) return 0;
+
+    static char names[4][256];
+    static unsigned slot;
+    unsigned s = slot++ & 3u;
+    memcpy(names[s], hit_path, sizeof(names[s]));
+    info->dli_fbase = (void *)base;
+    info->dli_fname = names[s];
+    return 1;
+}
+#define dladdr safe_dladdr
 
 typedef int  (*init_fn)(void *);
 typedef void (*main_fn)(void *);
@@ -2245,8 +2330,17 @@ static void g5_sanitize_log_text(char *dst, size_t cap, const char *src, size_t 
 
 static int g5_is_noisy_seqlog(const char *s)
 {
+    if (strstr(s, "[INFRA_WRAPPER]") != NULL) {
+        if (strstr(s, "Mount") != NULL ||
+            strstr(s, "Unmount") != NULL ||
+            strstr(s, "GetStatus") != NULL ||
+            strstr(s, "Fsys") != NULL ||
+            strstr(s, "mpr_err") != NULL) {
+            return 0;
+        }
+        return 1;
+    }
     return (strncmp(s, "fps=", 4) == 0 ||
-            strstr(s, "[INFRA_WRAPPER]") != NULL ||
             strstr(s, "dfs_factor") != NULL ||
             strstr(s, "power_save") != NULL ||
             strstr(s, "SEQUENCE FATAL ERROR") != NULL ||
@@ -2756,6 +2850,82 @@ static inline uint64_t g5_monotonic_us_fast(void) {
 }
 
 /* 统一 GOT 槽位改写辅助，避免多处重复 mprotect/log 样板代码 */
+typedef int (*osal_valloc_msg_wait_fn_t)(uint32_t qid, void *out, uint32_t size, uint32_t flags);
+static osal_valloc_msg_wait_fn_t g_orig_valloc_msg_wait;
+static uint32_t g_upm_fake_msg[16];
+
+/* register_callback 第 1734 行：upm_add_battery_check 对固定队列 0x00924222 分配失败即断言。 */
+static int g5_hook_valloc_msg_wait(uint32_t qid, void *out, uint32_t size, uint32_t flags)
+{
+    int rc = g_orig_valloc_msg_wait ? g_orig_valloc_msg_wait(qid, out, size, flags) : -1;
+    if (rc == 0 || qid != 0x00924222u || !out)
+        return rc;
+    memset(g_upm_fake_msg, 0, sizeof g_upm_fake_msg);
+    *(void **)out = g_upm_fake_msg;
+    logf_("UPM_VALLOC qid=0x%08x size=%u flags=%u rc=%d -> fake %p",
+          qid, size, flags, rc, (void *)g_upm_fake_msg);
+    return 0;
+}
+
+static uintptr_t find_elf32_got_slot(uintptr_t fbase, const char *sym_name)
+{
+    if (!fbase || !sym_name) return 0;
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)fbase;
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_ident[EI_CLASS] != ELFCLASS32) {
+        return 0;
+    }
+    const Elf32_Phdr *phdr = (const Elf32_Phdr *)(fbase + ehdr->e_phoff);
+    const Elf32_Dyn *dyn = NULL;
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const Elf32_Dyn *)(fbase + phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    uintptr_t symtab_val = 0, strtab_val = 0;
+    uintptr_t jmprel_val = 0, rel_val = 0;
+    uint32_t pltrelsz = 0, relsz = 0, pltrel_type = 0;
+    for (const Elf32_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+        switch (d->d_tag) {
+            case DT_SYMTAB:   symtab_val  = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_STRTAB:   strtab_val  = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_JMPREL:   jmprel_val  = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelsz    = (uint32_t)d->d_un.d_val;  break;
+            case DT_PLTREL:   pltrel_type = (uint32_t)d->d_un.d_val;  break;
+            case DT_REL:      rel_val     = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_RELSZ:    relsz       = (uint32_t)d->d_un.d_val;  break;
+            default: break;
+        }
+    }
+    if (!symtab_val || !strtab_val) return 0;
+    const Elf32_Sym *symtab = (const Elf32_Sym *)((symtab_val >= fbase) ? symtab_val : (fbase + symtab_val));
+    const char *strtab = (const char *)((strtab_val >= fbase) ? strtab_val : (fbase + strtab_val));
+
+    if (jmprel_val && pltrelsz && pltrel_type == DT_REL) {
+        const Elf32_Rel *rels = (const Elf32_Rel *)((jmprel_val >= fbase) ? jmprel_val : (fbase + jmprel_val));
+        uint32_t cnt = pltrelsz / (uint32_t)sizeof(Elf32_Rel);
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t sidx = ELF32_R_SYM(rels[i].r_info);
+            if (sidx && strcmp(strtab + symtab[sidx].st_name, sym_name) == 0) {
+                return (uintptr_t)rels[i].r_offset;
+            }
+        }
+    }
+    if (rel_val && relsz) {
+        const Elf32_Rel *rels = (const Elf32_Rel *)((rel_val >= fbase) ? rel_val : (fbase + rel_val));
+        uint32_t cnt = relsz / (uint32_t)sizeof(Elf32_Rel);
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t sidx = ELF32_R_SYM(rels[i].r_info);
+            if (sidx && strcmp(strtab + symtab[sidx].st_name, sym_name) == 0) {
+                return (uintptr_t)rels[i].r_offset;
+            }
+        }
+    }
+    return 0;
+}
+
 static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, const char *label) {
     uintptr_t slot = fbase + got_off;
     uintptr_t page = slot & ~(uintptr_t)0xfffu;
@@ -3543,6 +3713,9 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_)
     ucontext_t *uc = (ucontext_t *)uc_;
     Dl_info a = {0}, b = {0};
     uintptr_t pc = uc->uc_mcontext.arm_pc, lr = uc->uc_mcontext.arm_lr;
+    logf_("CRASH RAW sig=%d tid=%ld fault=%p pc=%p lr=%p sp=%p",
+          sig, (long)syscall(224), si ? si->si_addr : NULL,
+          (void *)pc, (void *)lr, (void *)uc->uc_mcontext.arm_sp);
     dladdr((void *)pc, &a);
     dladdr((void *)lr, &b);
     logf_("CRASH sig=%d tid=%ld fault=%p pc=%p(%s+0x%lx %s) lr=%p(%s+0x%lx %s) sp=%p",
@@ -4309,20 +4482,26 @@ static void g4_handoff_real_device(void)
     /* 安装 libmpr.so SIGSEGV 崩溃免疫桩 (彻底杜绝 0x7ef05e 野指针崩溃，保全媒体主进程) */
     patch_libmpr_crash_guard();
 
-    /* 安装 callback_direct / callback_tp_raw 等 12B 安全隔离桩，并追踪 libObj pthread_create */
+    /* 安装 callback_direct / callback_tp_raw 等 12B 安全隔离桩，并动态定位追踪 libObj pthread_create */
     g_real_handoff_stage = "4_infra_input_bridge";
     install_g4_key_intercept(g4base);
-    hook_got_slot(g4base, 0x13d92b0u, (void *)hook_pthread_create_tracker, "libObj.so GOT[pthread_create]");
+    uintptr_t libobj_got_pthread = find_elf32_got_slot(g4base, "pthread_create");
+    if (libobj_got_pthread != 0u) {
+        logf_("RESOLVE: libObj.so GOT[pthread_create] 动态解析偏移 0x%lx", (unsigned long)libobj_got_pthread);
+        hook_got_slot(g4base, libobj_got_pthread, (void *)hook_pthread_create_tracker, "libObj.so GOT[pthread_create]");
+    } else {
+        logf_("RESOLVE_WARN: 未能在 libObj.so PT_DYNAMIC 中定位 GOT[pthread_create]，跳过追踪以避免错写");
+    }
     logf_("G4_HANDOFF [4/5]: 四代输入竞争线程已交接清退，callback_* 防唤醒隔离桩就绪");
 
     g_real_handoff_stage = "g4_released";
     logf_("G4_HANDOFF: 四代独占硬件资源与输入队列释放完成，准备拉起五代原生输入与 UI");
 
-    /* [5/5] 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中四代 /mnt/sd */
-    (void)mkdir("/mnt/sdcard", 0777);
+    /* [5/5] 对齐 SD 卡多路径挂载点（不要预先 mkdir 软链目标本身，否则 symlink 返回 EEXIST） */
+    (void)rmdir("/mnt/sdcard");
     (void)symlink("/mnt/sd", "/mnt/sdcard");
     (void)mkdir("/media", 0777);
-    (void)mkdir("/media/sdcard", 0777);
+    (void)rmdir("/media/sdcard");
     (void)symlink("/mnt/sd", "/media/sdcard");
     logf_("G4_HANDOFF [5/5]: 已建立 SD 卡多路径软链接 (/mnt/sdcard, /media/sdcard -> /mnt/sd)");
 }
@@ -4956,6 +5135,8 @@ static void *astra_thread(void *unused)
         g_appfw_base = app_base;
 
         hook_got_slot(app_base, 0x0377b408u, (void *)astra_assert_ignore, "appFw.so GOT[__assert_fail]");
+        g_orig_valloc_msg_wait = (osal_valloc_msg_wait_fn_t)dlsym(RTLD_DEFAULT, "osal_valloc_msg_wait");
+        hook_got_slot(app_base, 0x0377b5e4u, (void *)g5_hook_valloc_msg_wait, "appFw.so GOT[osal_valloc_msg_wait]");
 
         /* 动态修补 notify_model_system_error (偏移 0x02bc3174) -> bx lr (Thumb) */
         uintptr_t pNotifyErr = app_base + 0x02bc3174u;
@@ -7041,11 +7222,11 @@ int Application_System_Init(void *arg)
     mkdir(LOG_DIR, 0755);
     mkdir(STATE_DIR, 0755);
 
-    /* 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中四代 /mnt/sd */
-    (void)mkdir("/mnt/sdcard", 0777);
+    /* 对齐 SD 卡多路径挂载点（先清理同名空目录，再建软链接） */
+    (void)rmdir("/mnt/sdcard");
     (void)symlink("/mnt/sd", "/mnt/sdcard");
     (void)mkdir("/media", 0777);
-    (void)mkdir("/media/sdcard", 0777);
+    (void)rmdir("/media/sdcard");
     (void)symlink("/mnt/sd", "/media/sdcard");
     struct stat log_st;
     if (stat(LOG_PATH, &log_st) == 0 && log_st.st_size > 512 * 1024) {
