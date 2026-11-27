@@ -3596,15 +3596,20 @@ static void logf_(const char *fmt, ...)
     va_start(ap, fmt);
     n += vsnprintf(buf + n, sizeof buf - n - 1, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
+    if (n < 0) n = 0;
+    if (n > (int)sizeof buf - 2) n = (int)sizeof buf - 2;
     buf[n++] = '\n';
+    buf[n] = '\0';
     pthread_mutex_lock(&g_logmu);
-    (void)write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
+    (void)write(2, buf, (size_t)n); /* 实时输出至控制台/QEMU串口 */
     if (g_logfd >= 0) {
-        int is_critical = (strstr(buf, "CRASH") || strstr(buf, "POWEROFF") ||
-                           strstr(buf, "ABORT") || strstr(buf, "FALLBACK") ||
-                           strstr(buf, "ASSERT"));
-        if (g_astra_debug_verbose || is_critical || g_log_bytes_written < ASTRA_LOG_MAX_BYTES) {
+        int allow = (g_astra_debug_verbose || g_log_bytes_written < ASTRA_LOG_MAX_BYTES);
+        if (!allow) {
+            allow = (strstr(buf, "CRASH") != NULL || strstr(buf, "POWEROFF") != NULL ||
+                     strstr(buf, "ABORT") != NULL || strstr(buf, "FALLBACK") != NULL ||
+                     strstr(buf, "ASSERT") != NULL);
+        }
+        if (allow) {
             ssize_t nw = write(g_logfd, buf, (size_t)n);
             if (nw > 0) g_log_bytes_written += (size_t)nw;
         } else if (!g_log_capped) {
