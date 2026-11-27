@@ -48,13 +48,21 @@ static void init_context_guard(void) {
     }
 
     uintptr_t base = ((uintptr_t)pInjS & ~1u) - 0x8a2408u;
-    void **pGetterVar = (void **)(base + 0x148a6bcu);
+    static const uint8_t exp_set_getter[8] = { 0x02u, 0x4bu, 0x80u, 0xb5u, 0x7bu, 0x44u, 0x00u, 0xafu };
+    uintptr_t getter_off = 0x148a6bcu;
+    if (memcmp((const void *)(base + 0x854670u), exp_set_getter, sizeof(exp_set_getter)) == 0) {
+        uint32_t rel = 0;
+        memcpy(&rel, (const void *)(base + 0x85467cu), sizeof(rel));
+        getter_off = (uintptr_t)(0x854678u + rel);
+    }
+    void **pGetterVar = (void **)(base + getter_off);
     *pGetterVar = (void *)dummy_context_getter;
 
     typedef void (*set_getter_fn)(void *(*)(void));
     set_getter_fn set_getter = (set_getter_fn)(base + 0x854671u);
     set_getter(dummy_context_getter);
-    printf("[+] Context Stub & Pointer Guard Armed (base=%p, getter=%p)\n", (void *)base, dummy_context_getter);
+    printf("[+] Context Stub & Pointer Guard Armed (base=%p, getter_off=0x%lx, getter=%p)\n",
+           (void *)base, (unsigned long)getter_off, dummy_context_getter);
 }
 
 static void* worker(void *arg) {

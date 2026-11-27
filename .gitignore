@@ -49,3 +49,16 @@ tools/flash/camtool/data/
 tools/flash/diagnostic/
 tools/flash/blackbox_reads/
 work/
+
+# Ignore all extracted contents inside firmware subdirs
+firmware/backup/*
+!firmware/backup/.gitkeep
+firmware/gen4/*
+!firmware/gen4/.gitkeep
+firmware/gen5/*
+!firmware/gen5/.gitkeep
+
+# Local sparse images, macOS metadata & hardware injection logs
+*.simg
+.DS_Store
+tools/flash/hardware/logs/

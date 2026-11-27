@@ -1,56 +1,29 @@
-import os
+"""生成保留 GNU 符号哈希的一代 libObj.so。"""
+
 from pathlib import Path
-from elftools.elf.elffile import ELFFile
+from tempfile import TemporaryDirectory
+
+from elf_samehash_rename import rename
+
 
 ROOT = Path(__file__).resolve().parents[2]
-src_path = ROOT / "firmware" / "gen4" / "lib" / "libObj.so"
-out_path = ROOT / "build_out" / "libObj.so"
-out_path.parent.mkdir(parents=True, exist_ok=True)
+ORIGINAL_INIT = "Application_System_Init"
+RENAMED_INIT = "Application_System_InjS"
 
-with open(src_path, 'rb') as f:
-    data = bytearray(f.read())
 
-with open(src_path, 'rb') as f:
-    elffile = ELFFile(f)
-    dynstr = elffile.get_section_by_name('.dynstr')
-    dynstr_offset = dynstr.header['sh_offset']
-    dynstr_data = dynstr.data()
+def main():
+    source = ROOT / "firmware" / "gen4" / "lib" / "libObj.so"
+    output = ROOT / "build_out" / "libObj.so"
+    output.parent.mkdir(parents=True, exist_ok=True)
 
-# Find Application_System_Init in dynstr data
-target = b'Application_System_Init'
-idx = dynstr_data.find(target)
-if idx == -1:
-    raise RuntimeError('Application_System_Init not found in .dynstr')
+    # 引导器按新名字查找一代入口。生成工具验证新名字可通过动态符号哈希解析。
+    with TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / output.name
+        rename(source, candidate, [ORIGINAL_INIT], mapping={ORIGINAL_INIT: RENAMED_INIT})
+        candidate.replace(output)
 
-# Replacement: 22 bytes + NUL -> 'Application_G4Old_Init\0'
-# Length of 'Application_G4Old_Init' is 22 characters + 1 NUL = 23 bytes.
-# Wait, let's check exact lengths:
-# 'Application_System_Init' -> 23 chars + NUL = 24 bytes? Let's check len(target)
-print(f'Target len: {len(target)}, string: {target}')
-replacement = b'Application_G4Old_Init\x00'
-print(f'Replacement len: {len(replacement)}, string: {replacement}')
-assert len(replacement) == len(target), f'Length mismatch: {len(replacement)} vs {len(target)}'
+    print(f"已生成 {output}，入口 {RENAMED_INIT} 的 GNU 哈希查找通过")
 
-# Patch data
-patch_offset = dynstr_offset + idx
-data[patch_offset:patch_offset + len(target)] = replacement
 
-with open(out_path, 'wb') as f:
-    f.write(data)
-
-print(f'Successfully generated {out_path} (size: {len(data)})')
-
-# Verify with pyelftools
-with open(out_path, 'rb') as f:
-    ef2 = ELFFile(f)
-    dynsym2 = ef2.get_section_by_name('.dynsym')
-    found = False
-    for sym in dynsym2.iter_symbols():
-        if sym.name == 'Application_System_Init':
-            found = True
-            print('ERROR: Application_System_Init still found in dynsym!')
-        elif 'Application_G4Old_Init' in sym.name:
-            print(f'Found renamed symbol in dynsym: {sym.name}')
-
-    if not found:
-        print('VERIFIED: Application_System_Init is completely gone from dynsym!')
+if __name__ == "__main__":
+    main()

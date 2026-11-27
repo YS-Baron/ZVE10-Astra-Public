@@ -124,6 +124,7 @@ def prepare_gen5(gen5_root: Path) -> None:
         (["lib/AdjChkConfig.so", "usr/lib/AdjChkConfig.so", "AdjChkConfig.so"], "AdjChkConfig.so", True),
         (["lib/libObj_g5.so", "lib/libObj.so", "usr/lib/libObj.so", "libObj_g5.so", "libObj.so"], "libObj_g5.so", True),
         (["lib/libmpr_g5.so", "lib/libmpr.so", "usr/lib/libmpr.so", "libmpr_g5.so", "libmpr.so"], "libmpr_g5.so", True),
+        (["lib/libInfraAppRemoteBoard.so", "usr/lib/libInfraAppRemoteBoard.so", "libInfraAppRemoteBoard.so"], "libInfraAppRemoteBoard.so", False),
         (["lib/libInfraFsys_g5.so", "lib/libInfraFsys.so", "usr/lib/libInfraFsys.so", "libInfraFsys_g5.so"], "libInfraFsys_g5.so", False),
     ]
     for candidates, dst_name, required in mapping:

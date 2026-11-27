@@ -20,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -39,6 +40,11 @@ G5_SHARE_APP = ROOT / "firmware" / "gen5" / "share" / "app"
 
 EXPECTED_IMG_SIZE = 314_572_800
 EXPECTED_BLOCKS = 307_200
+KNOWN_FACTORY_LIBOBJ_HASHES = {
+    "bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea": "dump (21,305,456 B)",
+    "cfdc59b94fa56116e9d99154ca03a2c1aaf6039dd272679b78b0b76e21c722ac": "fw-2.03 (21,305,528 B)",
+}
+DOCKER_EXT2_IMAGE = "ubuntu:24.04"
 
 
 def win_to_wsl(p: Path) -> str:
@@ -259,15 +265,29 @@ def verify_factory_checksums() -> None:
 
 
 def run_wsl_e2fsck(img: Path) -> None:
-    img_wsl = win_to_wsl(img)
-    res = subprocess.run(
-        ["wsl", "-u", "root", "-e", "/sbin/e2fsck", "-fn", img_wsl],
-        capture_output=True,
-    )
+    resolved = img.resolve()
+    if shutil.which("e2fsck"):
+        cmd = ["e2fsck", "-fn", str(resolved)]
+        label = "Linux"
+    elif shutil.which("wsl"):
+        cmd = ["wsl", "-u", "root", "-e", "/sbin/e2fsck", "-fn", win_to_wsl(resolved)]
+        label = "WSL"
+    elif shutil.which("docker"):
+        cmd = [
+            "docker", "run", "--rm",
+            "-v", f"{resolved.parent}:{resolved.parent}:ro",
+            DOCKER_EXT2_IMAGE,
+            "/sbin/e2fsck", "-fn", str(resolved),
+        ]
+        label = f"Docker ({DOCKER_EXT2_IMAGE})"
+    else:
+        raise RuntimeError("未检测到本地 e2fsck、WSL 或 Docker，无法执行 ext2 只读检查")
+
+    res = subprocess.run(cmd, capture_output=True)
     out = res.stdout.decode("utf-8", errors="replace") + res.stderr.decode("utf-8", errors="replace")
-    assert res.returncode == 0, f"WSL e2fsck -fn 失败 (rc={res.returncode}):\n{out}"
+    assert res.returncode == 0, f"{label} e2fsck -fn 失败 (rc={res.returncode}):\n{out}"
     summary_line = [ln for ln in out.splitlines() if "files" in ln and "blocks" in ln]
-    print(f"[PASS] WSL e2fsck -fn 只读检查通过: {summary_line[-1] if summary_line else out.strip()}")
+    print(f"[PASS] {label} e2fsck -fn 只读检查通过: {summary_line[-1] if summary_line else out.strip()}")
 
 
 def main() -> int:
@@ -339,14 +359,18 @@ def main() -> int:
         }
         qemu_work = os.environ.get("ZVE10_QEMU_WORK", "").strip()
         if qemu_work:
-            wsl_rootfs_check = subprocess.run(
-                ["wsl", "-u", "root", "-e", "bash", "-lc",
-                 f"if [ -d '{qemu_work}/rootfs/lib' ]; then ls -1 '{qemu_work}/rootfs/lib'; fi"],
-                capture_output=True,
-            )
-            if wsl_rootfs_check.returncode == 0 and wsl_rootfs_check.stdout.strip():
-                wsl_libs = {ln.strip() for ln in wsl_rootfs_check.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()}
-                rootfs_base_libs |= wsl_libs
+            local_rootfs_lib = Path(qemu_work) / "rootfs" / "lib"
+            if local_rootfs_lib.is_dir():
+                rootfs_base_libs |= {p.name for p in local_rootfs_lib.iterdir()}
+            elif shutil.which("wsl"):
+                wsl_rootfs_check = subprocess.run(
+                    ["wsl", "-u", "root", "-e", "bash", "-lc",
+                     f"if [ -d '{qemu_work}/rootfs/lib' ]; then ls -1 '{qemu_work}/rootfs/lib'; fi"],
+                    capture_output=True,
+                )
+                if wsl_rootfs_check.returncode == 0 and wsl_rootfs_check.stdout.strip():
+                    wsl_libs = {ln.strip() for ln in wsl_rootfs_check.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()}
+                    rootfs_base_libs |= wsl_libs
         avail_libs = (
             rootfs_base_libs
             | {
@@ -362,10 +386,14 @@ def main() -> int:
         )
 
         # 4. 校验 11 个核心注入二进制（内容抽取、权限、SHA-256、ELF ABI、特定符号）
+        fac_imdb_meta = tree_fac.get("/lib/libIMDB.so")
+        fac_imdb_size = fac_imdb_meta[4] if fac_imdb_meta else 37044
+        expected_imdb_src = (OUT / "libIMDB_g5_fw.so") if fac_imdb_size == 37204 else (OUT / "libIMDB_g5.so")
+
         binaries: list[tuple[Path, str]] = [
             (OUT / "im_patched.elf", "/bin/im.elf"),
             (OUT / "libMWF.so", "/lib/libMWF.so"),
-            (OUT / "libIMDB_g5.so", "/lib/libIMDB.so"),
+            (expected_imdb_src, "/lib/libIMDB.so"),
             (OUT / "appFwBoot_real.so", "/lib/appFwBoot.so"),
             (OUT / "libappFwBoot_g5.so", "/lib/libappFwBoot_g5.so"),
             (OUT / "libOb5.so", "/lib/libOb5.so"),
@@ -424,7 +452,10 @@ def main() -> int:
         assert ino_obj is not None, "缺少 /lib/libObj.so"
         obj_data = r_new.read_file(ino_obj, verify=True)
         obj_hash = hashlib.sha256(obj_data).hexdigest()
-        assert obj_hash == "bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea", f"/lib/libObj.so 哈希与出厂不符: {obj_hash}"
+        fac_obj_hash = tree_fac["/lib/libObj.so"][5]
+        assert obj_hash == fac_obj_hash and obj_hash in KNOWN_FACTORY_LIBOBJ_HASHES, (
+            f"/lib/libObj.so 哈希与出厂不符: {obj_hash} (factory={fac_obj_hash})"
+        )
 
         print(f"[PASS] 9 个核心注入 .so + 原厂 im.elf 与 原厂 libObj.so 严格校验全通过")
 
